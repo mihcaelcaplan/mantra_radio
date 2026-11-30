@@ -1,12 +1,46 @@
 # synth
 
-The MicroDexed DX7 FM engine as plain C++, driven by `midi::Event`s.
+The MicroDexed DX7 FM engine as plain C++, driven by `midi::Event`s, with sound settings on top of the loaded voice and stereo effects after it. `SynthSource` is what the engine plays as `Source::Synth`.
+
+## How it fits
+
+```
+ main loop:  post(midi::Event), setAdsr(), setReverb(), ...
+                 │ EventQueue<256>       │ SettingQueue<32>
+                 ▼                       ▼
+ audio interrupt:  SynthSource::render() ──▶ FmSynth (mono) ──▶ fx: chorus, delay, reverb (stereo) ──▶ Engine
+```
 
 - `src/fm_synth.*`: `FmSynth`, a small API over MicroDexed's `Dexed` class (notes, CCs, pitch bend, voice loading, volume).
 - `src/synth_source.*`: `SynthSource`, the engine's `Source::Synth` (`BlockRenderer`). It owns the synth, the effects (`lib/fx`: chorus, delay, reverb, run in stereo after the synth) and two lock-free queues, for MIDI events and settings. The main loop calls `post()` and the setters below; the audio interrupt drains both queues, then renders one block.
 - `src/dexed/`: the FM core from [MicroDexed](https://codeberg.org/dcoredump/MicroDexed) at commit `c30955409ad9`, which is based on [Dexed](https://github.com/asb2m10/dexed) and Google's music-synthesizer-for-android.
 
-## Sound settings
+Related: [engine](../engine/README.md) (plays it), [midi](../midi/README.md) (events and queues), [fx](../fx/README.md) (effects and their memory). The bridge reaches the setters through typed `synth.param` and `fx.param` messages ([bridge messages](../../../docs/bridge/messages.md)).
+
+## Quick usage
+
+```cpp
+static SynthSource synth;              // allocates the effect buffers: construct at startup
+engine.setSynth(&synth);
+
+// main loop
+synth.post(midi::Event::noteOn(0, 60, 100));
+synth.setAdsr(0.01f, 0.3f, 0.6f, 0.8f);
+synth.setReverb(0.7f, 0.3f);
+```
+
+## Key API
+
+- `SynthSource::post(event)`: MIDI in, main loop. False if the queue is full.
+- `SynthSource::set*()`: sound settings and effects, main loop. False if the settings queue is full.
+- `SynthSource::setChannel(ch)`: listen on one channel, or `kOmni`.
+- `FmSynth::loadVoice()` / `loadPackedVoice()`: DX7 voice data, audio context only.
+
+The full settings and effects tables are under Details.
+
+## Details
+
+### Sound settings
 
 One call each, from the main loop (`SynthSource`) or the audio context (`FmSynth`). They sit on top of the loaded voice, survive `loadVoice()`, and reach notes that are already playing.
 
@@ -23,6 +57,10 @@ One call each, from the main loop (`SynthSource`) or the audio context (`FmSynth
 | `setAlgorithm(1..32)` | DX7 operator routing. -1 = the voice's own. |
 | `setFeedback(0..7)` | Operator feedback. -1 = the voice's own. |
 
+Times are approximate: they're mapped to the DX7's 100 rate steps, about 20% apart. Decay and release count down to -60 dB.
+
+### Effects
+
 Effects (`SynthSource` only), in this order after the synth. Each is off at level 0 and costs nothing when off.
 
 | Call | Does |
@@ -33,15 +71,23 @@ Effects (`SynthSource` only), in this order after the synth. Each is off at leve
 | `setTempo(bpm)` | Tempo for `setDelaySync`; synced times follow it. |
 | `setReverb(size, level)` | Freeverb-style room; size 0..1 sets the decay (about 0.5 s to 2 s and beyond). |
 
-Times are approximate: they're mapped to the DX7's 100 rate steps, about 20% apart. Decay and release count down to -60 dB. MIDI CCs: 73 attack, 75 decay, 72 release, 74 cutoff, 71 resonance, 91 reverb level, 93 chorus depth, 94 delay level.
+The effect buffers and what to do if RAM gets tight are in [fx](../fx/README.md).
 
-## Licence
+### MIDI CCs
+
+73 attack, 75 decay, 72 release, 74 cutoff, 71 resonance, 91 reverb level, 93 chorus depth, 94 delay level.
+
+### Testing on host
+
+`make -C teensy/host test` runs `host/synth_test.cpp` (and the engine and effects tests) with ASan and UBSan.
+
+### Licence
 
 `src/dexed/` is GPL-3.0-or-later (MicroDexed, Dexed) and Apache-2.0 (the Google files). See the licence files there. Anything linked with it, including the Teensy firmware, is distributed under GPL-3.0.
 
-## Changes from upstream
+### Changes from upstream
 
-Every change is marked `mantra radio:` in the source.
+Every change is marked `mantra radio:` in the source. This list is the modification record for the GPL port: keep it complete and itemised.
 
 - `config.h` is replaced by a slim version: no Arduino or Teensy Audio dependency. It includes a portable `signed_saturate_rshift` and `constrain`.
 - Removed `#include <Arduino.h>` / `<Audio.h>`, the `extern` globals from the MicroDexed sketch, and `OSAtomic` (deprecated on macOS).

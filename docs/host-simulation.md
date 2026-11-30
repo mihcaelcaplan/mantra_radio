@@ -2,6 +2,10 @@
 
 Plan: run both firmwares, and the SPI bridge between them, as normal programs on a laptop. No emulators.
 
+- **Today:** the Teensy side runs on host. `make -C teensy/host test` runs the engine, effects and synth tests; `teensy_sim` plays the engine through ffplay (see "Running the Teensy sim"). The bridge core has its own tests: `make -C shared/bridge test`.
+- **Next:** the ESP32 side on host, and the two connected by the bridge's socket transport.
+- **Where to go next:** the [bridge overview](bridge.md) for the link itself, and [bridge transport](bridge/transport.md) for the `Transport` interfaces and the loopback and socket implementations.
+
 ## Why
 
 - No emulator runs the Teensy 4.1 well, and none model the SGTL5000 audio shield.
@@ -21,7 +25,7 @@ Plan: run both firmwares, and the SPI bridge between them, as normal programs on
 ```
 
 - **Bridge:** framing, message types, CRC and flow control in plain C++, shared by both sides. It talks only to a small `Transport` interface.
-- **Transport:** one version backed by real SPI, one backed by a socket or in-memory queue.
+- **Transport:** one version backed by real SPI, one backed by a socket or in-memory queue. See [bridge transport](bridge/transport.md).
 - **ESP32 on host:** a WAV file stands in for Bluetooth audio. Real sockets run the web server.
 - **Teensy on host:** the audio engine (`teensy/lib/engine`) is plain C++ and doesn't use the Teensy Audio library, so it runs unchanged. On the board, a small `AudioStream` node in `teensy/src/main.cpp` calls it from the audio interrupt. On host, `teensy/host/main.cpp` calls it on a simulated I2S clock (see below).
 
