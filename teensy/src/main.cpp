@@ -11,6 +11,10 @@
 //
 // USB MIDI (USB type Serial + MIDI + Audio) plays the synth.
 //
+// The ESP32 bridge (docs/bridge.md): SPI1 slave in spi_slave.cpp, and the
+// dispatcher in lib/bridge_slave, run from loop(). `?` also prints its
+// counters.
+//
 // Build with -D MANTRA_METER (`pio run -e teensy41_meter`) to print, once a
 // second, the cycles each render() takes (min/avg/max, and % of the block's
 // time) and the free heap.
@@ -18,8 +22,10 @@
 #include <Audio.h>
 #include <malloc.h>
 
+#include "bridge_slave.h"
 #include "engine.h"
 #include "midi_event.h"
+#include "spi_slave.h"
 #include "synth_source.h"
 
 static_assert(Engine::kBlock == AUDIO_BLOCK_SAMPLES, "engine block size must match Audio library");
@@ -75,6 +81,19 @@ static AudioOutputI2S i2sOut;
 static AudioConnection patchL(engineNode, 0, i2sOut, 0);
 static AudioConnection patchR(engineNode, 1, i2sOut, 1);
 static AudioControlSGTL5000 codec;
+
+// What the bridge dispatcher needs from the board.
+class BoardPlatform : public BridgePlatform {
+ public:
+  void lockAudio() override { AudioNoInterrupts(); }
+  void unlockAudio() override { AudioInterrupts(); }
+  uint32_t millis() override { return ::millis(); }
+  float cpuPercent() override { return AudioProcessorUsageMax(); }
+};
+
+static SpiSlaveTransport spiLink;
+static BoardPlatform platform;
+static BridgeSlave bridgeSlave(spiLink, engine, synth, platform, "teensy41");
 
 static float volume = 0.5f;
 
@@ -139,6 +158,15 @@ static void printStats() {
                 (unsigned long)st.underruns, (unsigned long)st.dropped, (unsigned long)st.repeated,
                 AudioProcessorUsageMax(), AudioMemoryUsageMax(), (unsigned)freeHeap(),
                 synth.effectsOk() ? "" : "  EFFECTS OFF: out of memory");
+  const BridgeSlave::Stats& b = bridgeSlave.stats();
+  const SpiSlaveTransport::Stats& t = spiLink.stats();
+  Serial.printf("bridge %s  transfers %lu (short %lu)  bad %lu  lost %lu  batches %lu (dup %lu)  resets %lu  "
+                "audio %lu (fifo full %lu)  midi %lu  busy %lu  bad msgs %lu  backstops %lu\n",
+                bridgeSlave.linked() ? "linked" : "waiting", (unsigned long)t.transfers, (unsigned long)t.short_,
+                (unsigned long)b.badFrames, (unsigned long)b.lostFrames, (unsigned long)b.batches,
+                (unsigned long)b.duplicates, (unsigned long)b.resets, (unsigned long)b.audioFrames,
+                (unsigned long)b.audioDropped, (unsigned long)b.midiEvents, (unsigned long)b.busy,
+                (unsigned long)b.badMessages, (unsigned long)t.backstops);
 }
 
 void setup() {
@@ -150,6 +178,8 @@ void setup() {
   engine.setToneAmplitude(0.5f);
   engine.setSynth(&synth);
   setSource(Engine::Source::Synth);
+  spiLink.begin();
+  bridgeSlave.begin();  // READY up: the first reply carries link.hello
   Serial.println("mantra radio audio engine");
 #ifdef MANTRA_METER
   ARM_DEMCR |= ARM_DEMCR_TRCENA;  // cycle counter (startup enables it; be sure)
@@ -169,6 +199,9 @@ static void reportEffects() {
 }
 
 void loop() {
+  // The bridge first: loop() must come round once per 2.9 ms audio block
+  // while streaming, and nothing on this path blocks or prints.
+  bridgeSlave.service();
   reportEffects();
 #ifdef MANTRA_METER
   static elapsedMillis sinceMeter;
@@ -201,8 +234,6 @@ void loop() {
     synth.post(e);
   }
 
-  // TODO(bridge): feed MIDI bytes from the ESP32 through a midi::Parser
-  // (Source::Bridge) and synth.post() the events, like USB above.
-  // TODO(bridge): pull frames from the ESP32 over SPI and
-  // engine.fifo().push() them here.
+  // MIDI and audio from the ESP32 arrive through bridgeSlave.service() above:
+  // midi.event -> synth.post() (Source::Bridge), audio.frames -> engine.fifo().
 }

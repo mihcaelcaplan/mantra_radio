@@ -15,6 +15,7 @@
 //   91 reverb level, 93 chorus depth, 94 delay level.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -84,6 +85,12 @@ class SynthSource : public BlockRenderer {
   bool setTempo(float bpm) { return set(Setting::Kind::Tempo, bpm); }
   bool setReverb(float size, float level) { return set(Setting::Kind::Reverb, size, level); }
 
+  // Loads a DX7 voice, main loop side: a 155-byte VCED, or a 128-byte packed
+  // bulk-dump entry. Applied at the start of the next block (playing notes
+  // are cut, as FmSynth::loadVoice does). One voice in flight: false if the
+  // previous one hasn't been picked up yet.
+  bool postVoice(const uint8_t* data, bool packed);
+
   // False if an effect couldn't allocate its buffers at construction. The
   // synth still plays; that effect stays off. Report it at startup.
   bool effectsOk() const { return chorus_.ok() && delay_.ok() && reverb_.ok(); }
@@ -94,6 +101,11 @@ class SynthSource : public BlockRenderer {
   // Audio context (the I2S interrupt on the Teensy). Fills kBlock frames.
   // No allocation, no blocking.
   void render(int16_t* left, int16_t* right) override;
+
+  // While another source plays: settings and a posted voice still apply, so
+  // the queues never back up. Note-ons are dropped (nobody would hear them);
+  // note-offs and controllers apply, so nothing is left hanging for later.
+  void idle() override;
 
   // Direct access, audio context only (e.g. loading voices at startup).
   FmSynth& synth() { return synth_; }
@@ -107,11 +119,15 @@ class SynthSource : public BlockRenderer {
   void apply(const midi::Event& e);
   void apply(const Setting& s);
   void syncDelay();  // sixteenths at the tempo -> delay times
+  void applyVoice();
 
   FmSynth synth_;
   fx::Chorus chorus_;
   fx::Delay delay_;
   fx::Reverb reverb_;
+  uint8_t voice_[155];
+  bool voicePacked_ = false;
+  std::atomic<bool> voicePending_{false};  // main loop fills, audio clears
   float bpm_ = 120.0f;
   float sixteenths_[2] = {0.0f, 0.0f};  // 0: delay set in seconds
   Queue queue_;

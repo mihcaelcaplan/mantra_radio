@@ -20,6 +20,8 @@ class EventQueue {
   static_assert(N > 0 && (N & (N - 1)) == 0, "capacity must be a power of two");
 
  public:
+  static constexpr size_t kCapacity = N;
+
   // Producer side. False if full (event dropped).
   bool push(const T& e) {
     uint32_t h = head_.load(std::memory_order_relaxed);

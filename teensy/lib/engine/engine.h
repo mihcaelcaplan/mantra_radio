@@ -11,6 +11,7 @@
 //            the I2S clock is absorbed by dropping or repeating one frame.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -21,6 +22,9 @@
 struct BlockRenderer {
   virtual ~BlockRenderer() = default;
   virtual void render(int16_t* left, int16_t* right) = 0;
+  // Called instead of render() while this renderer isn't the selected
+  // source, once per block: a chance to drain queues without making sound.
+  virtual void idle() {}
 };
 
 class Engine {
@@ -59,6 +63,11 @@ class Engine {
   // Bridge pushes here (producer side).
   Fifo& fifo() { return fifo_; }
 
+  // Empties the fifo and goes back to buffering, for a track skip or pause.
+  // Safe from the producer side: the audio context does it at the start of
+  // the next render() (only the consumer may move the fifo's tail).
+  void flush() { flush_.store(true, std::memory_order_release); }
+
   // Fills kBlock frames. Safe to call from an interrupt.
   void render(int16_t* left, int16_t* right);
 
@@ -79,6 +88,7 @@ class Engine {
 
   BlockRenderer* synth_ = nullptr;
   Fifo fifo_;
+  std::atomic<bool> flush_{false};
   bool buffering_ = true;
   Stats stats_;
 };

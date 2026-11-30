@@ -1,0 +1,192 @@
+// Message types and bodies from docs/bridge/messages.md, as code.
+//
+// Plain C++, no Teensy or engine types, so it can move into shared/bridge
+// (both firmwares need the same ids and layouts) without changes. Until it
+// does, the ESP32 host sim has its own copy of the parts it uses
+// (esp32/host/sim_proto.h); keep the two in step with the doc.
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+#include "bridge/frame.h"
+#include "bridge/message.h"
+
+namespace bridge {
+namespace msg {
+
+// ---- Types. R = reliable (in a batch), U = unreliable.
+enum Type : uint8_t {
+  kHello = 0x01,         // M, S  U
+  kError = 0x02,         // M, S  R (code 1: U)
+  kLog = 0x03,           // S     U
+  kAudioFrames = 0x10,   // M     U
+  kStreamControl = 0x11, // M     R
+  kMidiEvent = 0x20,     // M     R
+  kEngineSource = 0x30,  // M     R
+  kEngineGain = 0x31,    // M     R
+  kEngineTone = 0x32,    // M     R
+  kSynthParam = 0x40,    // M     R
+  kSynthVoice = 0x41,    // M     R
+  kFxParam = 0x50,       // M     R
+  kEngineStats = 0x60,   // S     U
+  kSynthStatus = 0x61,   // S     U
+  kStatusRequest = 0x62, // M     U
+};
+
+// True for types that travel only in reliable batches.
+inline bool isReliable(uint8_t type) {
+  switch (type) {
+    case kError: case kStreamControl: case kMidiEvent: case kEngineSource: case kEngineGain:
+    case kEngineTone: case kSynthParam: case kSynthVoice: case kFxParam:
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr uint16_t kVersionMinor = 0;
+
+// ---- link.hello (24 bytes)
+enum Caps : uint32_t { kCapStream = 1u << 0, kCapSynth = 1u << 1, kCapFx = 1u << 2 };
+struct Hello {
+  uint16_t versionMinor = kVersionMinor;
+  uint16_t maxPayload = kMaxPayload;
+  uint32_t caps = 0;
+  char build[16] = {};
+};
+constexpr uint16_t kHelloSize = 24;
+inline void encode(const Hello& h, uint8_t* b) {
+  putU16(b, h.versionMinor);
+  putU16(b + 2, h.maxPayload);
+  putU32(b + 4, h.caps);
+  std::memcpy(b + 8, h.build, 16);
+}
+inline bool decode(const Message& m, Hello& h) {
+  if (m.n < kHelloSize) return false;
+  h.versionMinor = getU16(m.body);
+  h.maxPayload = getU16(m.body + 2);
+  h.caps = getU32(m.body + 4);
+  std::memcpy(h.build, m.body + 8, 16);
+  h.build[15] = 0;
+  return true;
+}
+
+// ---- link.error (4 bytes)
+enum ErrorCode : uint8_t { kErrVersion = 1, kErrBadMessage = 2, kErrBusy = 3 };
+constexpr uint16_t kErrorSize = 4;
+inline void encodeError(uint8_t code, uint8_t detail, uint16_t rseq, uint8_t* b) {
+  b[0] = code;
+  b[1] = detail;
+  putU16(b + 2, rseq);
+}
+
+// ---- stream.control (1 byte)
+enum StreamOp : uint8_t { kStreamStart = 0, kStreamStop = 1, kStreamFlush = 2 };
+
+// ---- engine.source wire values (independent of the C++ enum order)
+enum SourceWire : uint8_t { kSrcSilence = 0, kSrcTone = 1, kSrcSynth = 2, kSrcStream = 3 };
+
+// ---- midi.event: u8 count, 3 reserved, then count x {type, channel, d1, d2}
+constexpr uint16_t kMidiHeader = 4;
+constexpr uint16_t kMidiEventSize = 4;
+
+// ---- synth.param / fx.param: u8 id, 3 reserved, f32 v[4] (20 bytes)
+constexpr uint16_t kParamSize = 20;
+struct Param {
+  uint8_t id = 0;
+  float v[4] = {0, 0, 0, 0};
+};
+inline float getF32(const uint8_t* p) {
+  uint32_t u = getU32(p);
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+inline void putF32(uint8_t* p, float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  putU32(p, u);
+}
+inline void encode(const Param& p, uint8_t* b) {
+  b[0] = p.id;
+  b[1] = b[2] = b[3] = 0;
+  for (int i = 0; i < 4; ++i) putF32(b + 4 + 4 * i, p.v[i]);
+}
+inline bool decode(const Message& m, Param& p) {
+  if (m.n < kParamSize) return false;
+  p.id = m.body[0];
+  for (int i = 0; i < 4; ++i) p.v[i] = getF32(m.body + 4 + 4 * i);
+  return true;
+}
+
+enum SynthParamId : uint8_t {
+  kSynthAdsr = 1, kSynthClearAdsr = 2, kSynthFilter = 3, kSynthBrightness = 4, kSynthVibrato = 5,
+  kSynthTremolo = 6, kSynthGlide = 7, kSynthMono = 8, kSynthTune = 9, kSynthAlgorithm = 10,
+  kSynthFeedback = 11,
+};
+enum FxParamId : uint8_t { kFxChorus = 1, kFxDelay = 2, kFxDelaySync = 3, kFxTempo = 4, kFxReverb = 5 };
+
+// ---- synth.voice: u8 format, 3 reserved, data
+enum VoiceFormat : uint8_t { kVoiceVced = 0, kVoicePacked = 1 };
+constexpr uint16_t kVoiceHeader = 4;
+constexpr uint16_t kVcedSize = 155;
+constexpr uint16_t kPackedSize = 128;
+
+// ---- engine.stats (24 bytes)
+struct EngineStats {
+  uint32_t blocks = 0, underruns = 0, dropped = 0, repeated = 0;
+  uint16_t fifoFill = 0;
+  uint8_t buffering = 0, source = 0;
+  uint16_t cpuX100 = 0, crcErrors = 0;
+};
+constexpr uint16_t kEngineStatsSize = 24;
+inline void encode(const EngineStats& s, uint8_t* b) {
+  putU32(b, s.blocks);
+  putU32(b + 4, s.underruns);
+  putU32(b + 8, s.dropped);
+  putU32(b + 12, s.repeated);
+  putU16(b + 16, s.fifoFill);
+  b[18] = s.buffering;
+  b[19] = s.source;
+  putU16(b + 20, s.cpuX100);
+  putU16(b + 22, s.crcErrors);
+}
+inline bool decode(const Message& m, EngineStats& s) {
+  if (m.n < kEngineStatsSize) return false;
+  s.blocks = getU32(m.body);
+  s.underruns = getU32(m.body + 4);
+  s.dropped = getU32(m.body + 8);
+  s.repeated = getU32(m.body + 12);
+  s.fifoFill = getU16(m.body + 16);
+  s.buffering = m.body[18];
+  s.source = m.body[19];
+  s.cpuX100 = getU16(m.body + 20);
+  s.crcErrors = getU16(m.body + 22);
+  return true;
+}
+
+// ---- synth.status (12 bytes)
+struct SynthStatus {
+  uint8_t notesPlaying = 0, effectsOk = 0;
+  uint32_t midiDropped = 0, settingsDropped = 0;
+};
+constexpr uint16_t kSynthStatusSize = 12;
+inline void encode(const SynthStatus& s, uint8_t* b) {
+  b[0] = s.notesPlaying;
+  b[1] = s.effectsOk;
+  b[2] = b[3] = 0;
+  putU32(b + 4, s.midiDropped);
+  putU32(b + 8, s.settingsDropped);
+}
+inline bool decode(const Message& m, SynthStatus& s) {
+  if (m.n < kSynthStatusSize) return false;
+  s.notesPlaying = m.body[0];
+  s.effectsOk = m.body[1];
+  s.midiDropped = getU32(m.body + 4);
+  s.settingsDropped = getU32(m.body + 8);
+  return true;
+}
+
+}  // namespace msg
+}  // namespace bridge

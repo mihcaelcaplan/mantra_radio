@@ -66,13 +66,40 @@ void SynthSource::apply(const Setting& s) {
   }
 }
 
+bool SynthSource::postVoice(const uint8_t* data, bool packed) {
+  if (voicePending_.load(std::memory_order_acquire)) return false;
+  std::memcpy(voice_, data, packed ? 128 : 155);
+  voicePacked_ = packed;
+  voicePending_.store(true, std::memory_order_release);
+  return true;
+}
+
+void SynthSource::applyVoice() {
+  if (!voicePending_.load(std::memory_order_acquire)) return;
+  if (voicePacked_)
+    synth_.loadPackedVoice(voice_);
+  else
+    synth_.loadVoice(voice_);
+  voicePending_.store(false, std::memory_order_release);
+}
+
 void SynthSource::syncDelay() {
   if (sixteenths_[0] <= 0.0f) return;
   const float sixteenth = 15.0f / bpm_;  // a beat is a quarter: 60 / bpm / 4
   delay_.set(sixteenths_[0] * sixteenth, sixteenths_[1] * sixteenth, delay_.feedback(), delay_.mix());
 }
 
+void SynthSource::idle() {
+  applyVoice();
+  Setting s;
+  while (settings_.pop(s)) apply(s);
+  midi::Event e;
+  while (queue_.pop(e))
+    if (!(e.type == midi::Type::NoteOn && e.data2 > 0)) apply(e);
+}
+
 void SynthSource::render(int16_t* left, int16_t* right) {
+  applyVoice();  // before settings and notes, which then apply to it
   Setting s;
   while (settings_.pop(s)) apply(s);
   midi::Event e;

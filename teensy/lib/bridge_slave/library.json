@@ -1,0 +1,8 @@
+{
+  "name": "bridge_slave",
+  "version": "0.1.0",
+  "description": "mantra radio: the Teensy side of the ESP32 bridge. Decodes frames, applies them to the engine and synth, builds replies. Plain C++; see docs/bridge.md.",
+  "frameworks": "*",
+  "platforms": "*",
+  "dependencies": { "bridge": "*", "engine": "*", "synth": "*", "midi": "*" }
+}

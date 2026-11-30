@@ -3,14 +3,18 @@
 // Stands in for the hardware layer in src/main.cpp:
 //   I2S output -> raw PCM on stdout (s16le, stereo, 44.1 kHz, 128-frame blocks)
 //   SGTL5000   -> stub that logs volume() and applies it in software
-//   Bridge     -> a WAV/raw file pushed into the engine fifo in bursts,
-//                 optionally at a ppm clock offset to exercise drift handling
+//   Bridge     -> either a WAV/raw file pushed into the engine fifo in
+//                 bursts (optionally at a ppm clock offset, to exercise drift
+//                 handling), or with --bridge the real bridge dispatcher
+//                 (lib/bridge_slave) on a Unix socket, for the ESP32 host sim
 //
 //   ./build/teensy_sim | ffplay -f s16le -ar 44100 -ch_layout stereo -nodisp -
 //   ./build/teensy_sim --in song.wav --ppm 200 | ffplay ...
+//   ./build/teensy_sim --bridge /tmp/mantra_bridge.sock | ffplay ...   # then run esp32_sim
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +22,10 @@
 #include <thread>
 #include <vector>
 
+#include "bridge_slave.h"
 #include "engine.h"
+#include "socket_transport.h"
+#include "synth_source.h"
 
 namespace {
 
@@ -92,10 +99,28 @@ class FileBridge {
   size_t overflow_ = 0;
 };
 
+// The board's BridgePlatform, on host: the sim renders in this same thread,
+// so there is nothing to lock.
+class SimPlatform : public BridgePlatform {
+ public:
+  uint32_t millis() override {
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start_)
+                                     .count());
+  }
+
+ private:
+  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
 void usage() {
   std::fprintf(stderr,
                "usage: teensy_sim [options] > out.raw\n"
                "  --in FILE      stream source: WAV or raw (s16le stereo 44.1 kHz)\n"
+               "  --bridge PATH  be the Teensy end of the bridge on a Unix socket\n"
+               "                 (for esp32_sim); the ESP32 drives source, audio, MIDI\n"
+               "  --source NAME  starting source with --bridge: synth (default), stream,\n"
+               "                 tone or silence; the ESP32 can change it\n"
                "  --ppm N        producer clock offset in ppm (default 0)\n"
                "  --tone HZ      tone source at HZ (default 440, used when no --in)\n"
                "  --volume V     codec volume 0..1 (default 0.5)\n"
@@ -107,6 +132,8 @@ void usage() {
 
 int main(int argc, char** argv) {
   const char* inPath = nullptr;
+  const char* bridgePath = nullptr;
+  std::string startSource = "synth";
   double ppm = 0;
   float toneHz = 440.0f;
   float volume = 0.5f;
@@ -123,6 +150,8 @@ int main(int argc, char** argv) {
       return argv[++i];
     };
     if (a == "--in") inPath = next();
+    else if (a == "--bridge") bridgePath = next();
+    else if (a == "--source") startSource = next();
     else if (a == "--ppm") ppm = std::atof(next());
     else if (a == "--tone") toneHz = static_cast<float>(std::atof(next()));
     else if (a == "--volume") volume = static_cast<float>(std::atof(next()));
@@ -140,9 +169,32 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  if (inPath && bridgePath) {
+    std::fprintf(stderr, "--in and --bridge both feed the stream; pick one\n");
+    return 2;
+  }
+  if (bridgePath && fast) {
+    std::fprintf(stderr, "--bridge runs in real time (the ESP32 sim does); drop --fast\n");
+    return 2;
+  }
+
   static Engine engine;  // static: the fifo is 64 KB
+  static SynthSource synth;  // ~380 KB of effect buffers
+  engine.setSynth(&synth);
   SimCodec codec(engine);
   FileBridge bridge;
+
+  SimPlatform platform;
+  bridge::SocketSlave socket;
+  BridgeSlave slave(socket, engine, synth, platform, "teensy_sim");
+  if (bridgePath) {
+    std::signal(SIGPIPE, SIG_IGN);
+    if (!socket.listen(bridgePath)) {
+      std::fprintf(stderr, "can't listen on %s\n", bridgePath);
+      return 1;
+    }
+    if (!synth.effectsOk()) std::fprintf(stderr, "ERROR: effects off, out of memory\n");
+  }
 
   codec.enable();
   codec.volume(volume);
@@ -155,6 +207,19 @@ int main(int argc, char** argv) {
     }
     engine.setSource(Engine::Source::Stream);
     std::fprintf(stderr, "source: stream from %s at %+.0f ppm\n", inPath, ppm);
+  } else if (bridgePath) {
+    Engine::Source src = Engine::Source::Synth;  // as the board's setup()
+    if (startSource == "stream") src = Engine::Source::Stream;
+    else if (startSource == "tone") src = Engine::Source::Tone;
+    else if (startSource == "silence") src = Engine::Source::Silence;
+    else if (startSource != "synth") {
+      usage();
+      return 2;
+    }
+    engine.setSource(src);
+    slave.begin();
+    std::fprintf(stderr, "bridge: listening on %s; source %s until the ESP32 says otherwise\n", bridgePath,
+                 startSource.c_str());
   } else {
     engine.setSource(Engine::Source::Tone);
     std::fprintf(stderr, "source: tone %.1f Hz\n", toneHz);
@@ -182,7 +247,16 @@ int main(int argc, char** argv) {
     if (std::fwrite(out, sizeof(out), 1, stdout) != 1) break;  // player closed
 
     if (!fast) {
-      std::this_thread::sleep_until(start + std::chrono::duration<double>((b + 1) * blockSec));
+      const auto due = start + std::chrono::duration<double>((b + 1) * blockSec);
+      if (bridgePath) {
+        // loop() until the next block is due: the dispatcher runs between
+        // audio blocks, as on the board.
+        while (std::chrono::steady_clock::now() < due) {
+          if (!slave.service()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+      } else {
+        std::this_thread::sleep_until(due);
+      }
     }
   }
   std::fflush(stdout);
@@ -190,5 +264,13 @@ int main(int argc, char** argv) {
   const Engine::Stats& st = engine.stats();
   std::fprintf(stderr, "blocks %u  underruns %u  dropped %u  repeated %u  overflow %zu\n",
                st.blocks, st.underruns, st.dropped, st.repeated, bridge.overflow());
+  if (bridgePath) {
+    const BridgeSlave::Stats& b = slave.stats();
+    std::fprintf(stderr,
+                 "bridge: transfers %u  bad %u  lost %u  handshakes %u  batches %u (dup %u)  resets %u  "
+                 "audio %u (fifo full %u)  midi %u  busy %u  bad msgs %u  backstops %u\n",
+                 b.transfers, b.badFrames, b.lostFrames, b.handshakes, b.batches, b.duplicates, b.resets,
+                 b.audioFrames, b.audioDropped, b.midiEvents, b.busy, b.badMessages, socket.backstops());
+  }
   return 0;
 }

@@ -26,6 +26,7 @@ void Engine::setGain(float g) {
 }
 
 void Engine::render(int16_t* l, int16_t* r) {
+  if (synth_ && source_ != Source::Synth) synth_->idle();
   switch (source_) {
     case Source::Tone:
       renderTone(l, r);
@@ -62,6 +63,10 @@ void Engine::renderTone(int16_t* l, int16_t* r) {
 }
 
 void Engine::renderStream(int16_t* l, int16_t* r) {
+  if (flush_.exchange(false, std::memory_order_acq_rel)) {
+    fifo_.skip(fifo_.size());
+    buffering_ = true;
+  }
   size_t fill = fifo_.size();
 
   if (buffering_) {
