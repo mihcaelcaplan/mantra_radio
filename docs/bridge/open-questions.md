@@ -2,7 +2,12 @@
 
 Decisions the bridge spec hasn't settled yet, and deliberate differences from earlier drafts. Part of the [bridge spec](../bridge.md).
 
-- **Drift correction under bursty arrival:** a burst moves the fifo fill by about 880 frames, against a ±1 024-frame slack band. Bigger Bluetooth gaps could trigger spurious drop and repeat corrections. Test with bursty input in the host sim (`teensy_sim --in` with a burst pattern) before settling `kSlack`, or smooth the fill level drift correction uses. See [Flow control](flow-control.md).
+- **Drift correction under bursty arrival (confirmed; fix owned by mantra-radio-ae):** a burst moves the fifo fill by about 880 frames, against a ±1 024-frame slack band, so bursts trigger drop and repeat corrections that aren't real clock drift. Measured in the ESP32 host sim (`esp32_sim` → `dummy_peer` running the real `Engine` on a simulated I2S clock), 5 s of streaming:
+  - smooth arrival: 0 drops, 0 repeats, fifo steady at about 8 950 frames;
+  - 60 ms bursts (2 646 frames each): about 374 frames dropped and 10 repeated by drift correction, all spurious, since the sim has no real clock drift;
+  - no underruns, no hold-buffer drops and 0 bad frames in either case.
+
+  Reproduce with `make -C esp32/host run BURST=60`. The engine needs a smoothed fill level (or a wider slack while streaming) before bursty A2DP will play cleanly. See [Flow control](flow-control.md).
 - **`fx.order`:** the changelog drafts an ordered effect list with bypass flags. There's no API for it yet, so this spec leaves it out; the order is fixed at chorus, delay, reverb. Reserved type: `0x51`.
 - **`midi.event` layout:** structured 4-byte events, as in the changelog, rather than raw MIDI bytes through `midi::Parser`. They map one-to-one onto `midi::Event`, and they hold no parser state across lost frames. SysEx isn't carried.
 - **Header size:** 16 bytes, to fit `rseq` and `rack`. That makes the payload cap 1004, not the 1008 the review suggested with a 12-byte header, and `audio.frames` max 249 frames, not 250. See [Framing](framing.md).

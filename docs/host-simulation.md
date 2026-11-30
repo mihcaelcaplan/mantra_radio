@@ -3,7 +3,8 @@
 Plan: run both firmwares, and the SPI bridge between them, as normal programs on a laptop. No emulators.
 
 - **Today:** the Teensy side runs on host. `make -C teensy/host test` runs the engine, effects and synth tests; `teensy_sim` plays the engine through ffplay (see "Running the Teensy sim"). The bridge core has its own tests: `make -C shared/bridge test`.
-- **Next:** the ESP32 side on host, and the two connected by the bridge's socket transport.
+- **ESP32 on host:** `esp32/host` has `esp32_sim` (the bridge master, with WAV or sine audio arriving smoothly or in bursts) and `dummy_peer` (a stand-in Teensy running the real engine), connected by the bridge's socket transport. `make -C esp32/host check` runs both; `make -C esp32/host run BURST=60` shows bursty arrival.
+- **Next:** `teensy_sim --bridge`, so the real Teensy build replaces `dummy_peer`.
 - **Where to go next:** the [bridge overview](bridge.md) for the link itself, and [bridge transport](bridge/transport.md) for the `Transport` interfaces and the loopback and socket implementations.
 
 ## Why

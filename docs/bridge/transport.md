@@ -72,7 +72,9 @@ class SlaveTransport {
 |---|---|---|
 | **SPI (hardware)** | ESP-IDF `spi_device_polling_transmit`, on a bus initialised with DMA (`SPI_DMA_CH_AUTO`); 1024-byte transfers need it. Waits on the READY GPIO, with a timeout. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
 | **Loopback (host, tests)** | `LoopbackLink` owns both ends. `transfer()` swaps buffers in the calling thread: deterministic, no timing. It fails like a timeout if the slave hasn't armed. | Same object. Hooks can corrupt bytes or drop transfers. A dropped transfer reaches the slave as zeros, never as nothing, so `poll()` always has an RX. |
-| **Socket (host, two processes)** | Unix domain socket. Write 1024 bytes, read 1024 bytes back. | Answers each 1024-byte read with the armed reply. READY is a 1-byte token (`0x52`) sent by `arm()`. The same contract applies, including the backstop. The lockstep keeps the one-transfer lag of real SPI. |
+| **Socket (host, two processes)** | Unix domain socket. Write 1024 bytes, read 1024 bytes back. | Answers each 1024-byte read with the armed reply. READY is a 1-byte token (`0x52`) sent by `arm()`. The same contract applies, including the backstop. The lockstep keeps the one-transfer lag of real SPI. Code: `shared/bridge/host/socket_transport.*` (`SocketMaster`, `SocketSlave`). |
+
+**Host pair today:** `esp32/host` runs `esp32_sim` (master: WAV or sine as A2DP, smooth or bursty, hold buffer, credit) against `dummy_peer` (slave: the real `Engine` on a simulated I2S clock) over `SocketMaster`/`SocketSlave`. `teensy_sim --bridge` will replace `dummy_peer` once it exists. See [Host simulation](../host-simulation.md).
 
 ## Pins
 
