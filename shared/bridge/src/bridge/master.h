@@ -14,6 +14,10 @@
 //  - one reliable batch in flight: stream.control start after every
 //    handshake, resent with the same rseq until acked (reliability.md)
 //  - a stale (backstop) reply counts as a sign of life and nothing else
+//
+// Config::linkTest switches to bench bring-up: every poll() runs a transfer
+// carrying only a full-width link.test (no hello, no audio), and checks the
+// slave's link.test and link.test_report coming back (protocol.h).
 #pragma once
 
 #include <cstddef>
@@ -53,6 +57,7 @@ class Master {
     void* logCtx = nullptr;
     FrameHook hook = nullptr;
     void* hookCtx = nullptr;
+    bool linkTest = false;  // bench mode: link.test only, back to back
   };
 
   static constexpr double kBlockSec = 128.0 / 44100.0;  // streaming cadence
@@ -75,11 +80,20 @@ class Master {
   const msg::Hello& peer() const { return peer_; }
   const msg::EngineStats* peerStats() const { return haveStats_ ? &peerStats_ : nullptr; }
 
+  // Link test (Config::linkTest).
+  uint32_t linkTestSent() const { return testSent_; }
+  const msg::LinkTestCounters& linkTestReceived() const { return testRx_; }  // ours, from the slave's link.test
+  const msg::LinkTestCounters* linkTestReport() const { return haveTestReport_ ? &testReport_ : nullptr; }
+  // Clears our counters and forgets the slave's last report (between clock
+  // steps). The slave's counters run on; compare reports, not absolutes.
+  void resetLinkTest();
+
  private:
   void log(const char* fmt, ...);
   void holdPop(size_t n);
   size_t holdPeek(int16_t* out, size_t n) const;
   void handleReply(double now, size_t sentNow);
+  Result pollLinkTest(double now);
 
   MasterTransport& t_;
   Config cfg_;
@@ -107,6 +121,11 @@ class Master {
   uint8_t rx_[kTransferSize];
   int16_t audio_[2 * 249];
   Stats stats_;
+
+  uint32_t testCounter_ = 0, testSent_ = 0;
+  msg::LinkTestCounters testRx_;
+  msg::LinkTestCounters testReport_;
+  bool haveTestReport_ = false;
 };
 
 }  // namespace bridge

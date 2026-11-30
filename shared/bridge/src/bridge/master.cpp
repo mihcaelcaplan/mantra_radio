@@ -59,7 +59,57 @@ void Master::linkLost() {
   lastReplySeq_ = -1;
 }
 
+void Master::resetLinkTest() {
+  testSent_ = 0;
+  testRx_ = msg::LinkTestCounters();
+  haveTestReport_ = false;
+}
+
+Master::Result Master::pollLinkTest(double now) {
+  FramePacker pk(payload_);
+  if (cfg_.hook) cfg_.hook(pk.writer(), now, cfg_.hookCtx);
+  const size_t n = pk.writer().maxBody();
+  uint8_t* b = n >= msg::kLinkTestHeader ? pk.writer().reserve(msg::kLinkTest, static_cast<uint16_t>(n)) : nullptr;
+  if (b) msg::encodeLinkTest(testCounter_, b, n);
+  Header h;
+  h.seq = seq_++;
+  h.len = static_cast<uint16_t>(pk.size());
+  encodeTransfer(h, payload_, tx_);
+
+  if (!t_.transfer(tx_, rx_, cfg_.timeoutMs)) {
+    ++stats_.timeouts;
+    return Result::Failed;
+  }
+  ++testCounter_;
+  ++testSent_;
+  ++stats_.transfers;
+  lastXfer_ = now;
+
+  Header rh;
+  const uint8_t* rp;
+  if (decode(rx_, sizeof(rx_), rh, rp) != DecodeError::None) {
+    ++testRx_.crcErrors;
+    ++stats_.badReplies;
+    return Result::Transferred;
+  }
+  lastGood_ = now;
+  MessageReader rd(rp, rh.len);
+  Message m;
+  while (rd.next(m)) {
+    if (m.type == msg::kLinkTest) {
+      uint32_t counter = 0;
+      const bool ok = msg::checkLinkTest(m, counter);
+      testRx_.received(ok, counter);
+    } else if (m.type == msg::kLinkTestReport && msg::decode(m, testReport_)) {
+      haveTestReport_ = true;
+    }
+  }
+  if (rd.malformed()) ++testRx_.patternErrors;
+  return Result::Transferred;
+}
+
 Master::Result Master::poll(double now) {
+  if (cfg_.linkTest) return pollLinkTest(now);
   constexpr size_t kBlock = 128;
 
   // 1. Is a transfer due?

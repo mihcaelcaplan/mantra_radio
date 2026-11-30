@@ -26,15 +26,22 @@ Flash the Teensy first. With no ESP32 attached it simply waits, with READY high.
 
 - [ ] **Teensy, normal build:** from `teensy/`, run `pio run -e teensy41 -t upload`, then `pio device monitor -e teensy41`. Expect `mantra radio audio engine` and `source: synth`.
 - [ ] **Teensy, meter build (step 1 only):** `pio run -e teensy41_meter -t upload`. Same firmware, plus one `meter:` line per second.
+- [ ] **Teensy, link-test build (step 3 only):** `pio run -e teensy41_linktest -t upload`. Same firmware, plus one `linktest` line per second while the ESP32 runs the test. Add `-D MANTRA_SPI_MODE=n` (0–3) to a build to change the SPI mode it starts in.
 - [ ] **ESP32:** from `esp32/`, run `pio run -e esp32dev -t upload`, then `pio device monitor -e esp32dev`.
 
-Teensy serial keys (type them in the monitor): `t` tone, `f` synth, `s` stream, `0` silence, `+`/`-` volume, `?` stats.
+Teensy serial keys (type them in the monitor): `t` tone, `f` synth, `s` stream, `0` silence, `+`/`-` volume, `?` stats, `m` next SPI mode (0 → 1 → 2 → 3, live).
+
+About 2 s after boot, once USB serial is up, the Teensy prints one summary line:
+
+```
+boot: cpu X% of a 2901 us block (max), audio blocks N, heap free N, effects ok, spi mode 0, bridge waiting
+```
 
 ## Step 1: Teensy alone
 
 ESP32 not connected (or not powered).
 
-- [ ] **Effects allocated:** after boot there is **no** `ERROR: effects off …` line, and `?` shows no `EFFECTS OFF`. Record the `heap free` value from `?`.
+- [ ] **Effects allocated:** the `boot:` line says `effects ok`, and there is **no** `ERROR: effects off, their buffers didn't fit in the heap (N B free)` line. Record `heap free` from the `boot:` line.
 - [ ] **Tone out:** press `t`. A steady 440 Hz tone in the headphones. Press `+`/`-` and hear the level change.
 - [ ] **Synth out:** press `f`, then play notes over USB MIDI (keyboard or DAW; the Teensy shows up as a MIDI device). Try CC 91 (reverb), 93 (chorus) and 94 (delay) and hear each effect.
 - [ ] **Meter (meter build):** with the synth playing a chord and all three effects on, read the `meter:` line, e.g. `meter: render min … avg … max … us = avg …% max …% of 2901 us … heap free …`. Record avg % and max %. Pass: max under about 70% of the block.
@@ -54,11 +61,11 @@ Teensy not connected.
 
 ## Step 3: link test
 
-> **Planned, not yet built:** mantra-radio-19 (ESP32) and mantra-radio-ae (Teensy) are building the link test. The commands and pass line below are their plan; exact strings will be confirmed when it lands. The Teensy-side mode switch has no name yet.
+> **In progress:** the Teensy side has landed (uncommitted). The ESP32 side's commands and pass line below are mantra-radio-19's plan; exact strings will be confirmed when it lands.
 
 The link test is a separate ESP32 firmware that runs no audio. It sweeps the SPI clock 1 → 5 → 10 → 20 MHz, 3 s per step, then repeats, and prints one line per step.
 
-- [ ] **Flash the link test:** from `esp32/`, run `pio run -e esp32dev_linktest -t upload`, then `pio device monitor -e esp32dev_linktest`. The Teensy runs its normal build (`-e teensy41`).
+- [ ] **Flash the link test:** the Teensy gets `pio run -e teensy41_linktest -t upload`. Then, from `esp32/`, run `pio run -e esp32dev_linktest -t upload` and `pio device monitor -e esp32dev_linktest`. Keep a monitor open on each board.
 - [ ] **Scope check:** READY falls when CS falls and rises again before the next transfer. CS stays low for the whole 1024-byte transfer (about 0.82 ms at 10 MHz).
 - [ ] **Mode 0 sweep:** read one line per clock, for example:
 
@@ -66,12 +73,18 @@ The link test is a separate ESP32 firmware that runs no audio. It sweeps the SPI
   linktest 10 MHz mode 0: PASS  sent 3600 | teensy ok 3599 crc 0 pattern 0 missed 0 dup 0 | esp32 ok 3599 crc 0 pattern 0 missed 0 dup 0
   ```
 
-  PASS means `crc`, `pattern` and `missed` are 0 on both sides, and both `ok` counts are at least 95% of `sent` (the reply lag and the step edges cost a frame or two). `dup` is reported but not judged: a backstop re-send repeats a counter. `teensy no report` means nothing came back: check wiring and READY. Record PASS or FAIL for each clock.
-- [ ] **Mode 1, only if mode 0 fails** (every step fails with CRC errors from the first byte): flash `pio run -e esp32dev_linktest_mode1 -t upload` on the ESP32 **and** rebuild the Teensy in mode 1 (today: set `kCpol`/`kCpha` in `teensy/src/spi_slave.h`; a build flag is planned). The two ends must always match. Repeat the sweep.
-- [ ] **Pick the clock:** the highest clock that passes in the working mode, with margin (one step down if it's the top). Then set `EspSpiMaster::kClockHz` and `kMode` in `esp32/src/esp_spi_master.h` for the normal firmware, which is fixed at 10 MHz, mode 0 until then.
+  PASS means `crc`, `pattern` and `missed` are 0 on both sides, and both `ok` counts are at least 95% of `sent` (the reply lag and the step edges cost a frame or two). `dup` is reported but not judged: a backstop re-send repeats a counter. `teensy no report` means nothing came back: check wiring and READY. Record PASS or FAIL for each clock. The Teensy prints its side once a second:
+
+  ```
+  linktest running: ok N  crc N  pattern N  missed N  dup N  last N  |  spi mode 0  transfers N (short N)  backstops N  strays N
+  ```
+
+  On the Teensy, `ok` keeps rising and `crc`, `pattern` and `missed` stay at 0. `?` also prints this line in any build once a test has run.
+- [ ] **Mode 1, only if mode 0 fails** (every step fails with CRC errors from the first byte): flash `pio run -e esp32dev_linktest_mode1 -t upload` on the ESP32, and on the Teensy press `m` once. Expect `spi mode 1 (CPOL 0, CPHA 1); set the ESP32 to match`. If it says `spi mode unchanged: a transfer was in progress, try again`, press `m` again. The two ends must always match. Repeat the sweep.
+- [ ] **Pick the clock:** the highest clock that passes in the working mode, with margin (one step down if it's the top). Then set `EspSpiMaster::kClockHz` and `kMode` in `esp32/src/esp_spi_master.h` for the normal firmware, which is fixed at 10 MHz, mode 0 until then. If the mode is 1, also build the Teensy with `-D MANTRA_SPI_MODE=1`.
 - [ ] **If byte 0 is wrong:** suspect CPHA and CS-to-SCK setup time; see [SPI mode](bridge/transport.md#spi-mode).
 - [ ] **Unplug test:** pull the CS wire for a second mid-test and put it back. Teensy `?` shows a backstop or stray, and the next lines pass again.
-- [ ] **Back to normal:** flash the normal ESP32 firmware (`pio run -e esp32dev -t upload`).
+- [ ] **Back to normal:** flash the normal firmware on both boards (`pio run -e teensy41 -t upload`, `pio run -e esp32dev -t upload`).
 
 ## Step 4: tone over the bridge
 

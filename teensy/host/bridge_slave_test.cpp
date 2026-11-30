@@ -461,6 +461,46 @@ void testBadFramesAndVersion() {
   CHECK(rig.slave.stats().versionErrors == before + 1);
 }
 
+void testLinkTest() {
+  // Bench bring-up: link.test frames from the master, no handshake needed.
+  static Rig rig;
+  rig.slave.begin();
+  static uint32_t which = UINT32_MAX;
+  rig.link.setFault(corrupt, &which);
+  auto send = [&](uint32_t counter) {
+    uint8_t p[kMaxPayload];
+    MessageWriter w(p);
+    const size_t n = w.maxBody();
+    msg::encodeLinkTest(counter, w.reserve(msg::kLinkTest, static_cast<uint16_t>(n)), n);
+    return rig.transfer(p, w.size());
+  };
+  send(0);
+  CHECK(rig.slave.linkTestActive());
+  Reply r = send(1);  // answers the first test frame
+  CHECK(r.msgs.size() == 2);
+  if (r.msgs.size() == 2) {
+    CHECK(r.msgs[0].type == msg::kLinkTestReport);
+    CHECK(r.msgs[1].type == msg::kLinkTest);
+    CHECK(r.msgs[1].n == kMaxPayload - 4 - msg::kLinkTestReportSize - 4);  // full width: 972
+    uint32_t c;
+    CHECK(msg::checkLinkTest(r.msgs[1], c));
+    msg::LinkTestCounters k;
+    CHECK(msg::decode(r.msgs[0], k) && k.ok == 1);
+  }
+  which = rig.link.stats().transfers;  // garble the next one
+  send(2);
+  send(4);  // 3 never sent: missed
+  const auto& k = rig.slave.linkTest();
+  CHECK(k.ok == 3 && k.crcErrors == 1 && k.missed >= 1);
+  rig.link.setFault(nullptr, nullptr);
+
+  // A hello ends the test and starts the normal handshake.
+  rig.handshake();
+  CHECK(!rig.slave.linkTestActive());
+  r = rig.empty();
+  CHECK(r.has(msg::kHello) && !r.has(msg::kLinkTestReport));
+}
+
 void testSimClock() {
   // Host sims: sim.clock reaches the platform before the frame's audio.
   static Rig rig;
@@ -507,6 +547,7 @@ int main() {
   testBadFramesAndVersion();
   testVoice();
   testSimClock();
+  testLinkTest();
   if (failures) return 1;
   std::fprintf(stderr, "bridge_slave_test: all passed\n");
   return 0;

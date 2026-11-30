@@ -17,8 +17,31 @@ void IRAM_ATTR EspSpiMaster::readyIsr(void* arg) {
   if (woken) portYIELD_FROM_ISR();
 }
 
-bool EspSpiMaster::begin(const Pins& pins) {
+bool EspSpiMaster::addDevice() {
+  spi_device_interface_config_t dev = {};
+  dev.mode = kMode;
+  dev.clock_speed_hz = clockHz_;
+  dev.spics_io_num = pins_.cs;  // CS low for exactly one transfer
+  dev.queue_size = 1;
+  esp_err_t err = spi_bus_add_device(SPI3_HOST, &dev, &dev_);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(err));
+    dev_ = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool EspSpiMaster::setClock(int clockHz) {
+  if (dev_) spi_bus_remove_device(dev_);
+  dev_ = nullptr;
+  clockHz_ = clockHz;
+  return addDevice();
+}
+
+bool EspSpiMaster::begin(const Pins& pins, int clockHz) {
   pins_ = pins;
+  clockHz_ = clockHz;
 
   txDma_ = static_cast<uint8_t*>(heap_caps_malloc(bridge::kTransferSize, MALLOC_CAP_DMA));
   rxDma_ = static_cast<uint8_t*>(heap_caps_malloc(bridge::kTransferSize, MALLOC_CAP_DMA));
@@ -41,16 +64,7 @@ bool EspSpiMaster::begin(const Pins& pins) {
     return false;
   }
 
-  spi_device_interface_config_t dev = {};
-  dev.mode = kMode;
-  dev.clock_speed_hz = kClockHz;
-  dev.spics_io_num = pins.cs;  // CS low for exactly one transfer
-  dev.queue_size = 1;
-  err = spi_bus_add_device(SPI3_HOST, &dev, &dev_);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(err));
-    return false;
-  }
+  if (!addDevice()) return false;
 
   gpio_config_t io = {};
   io.pin_bit_mask = 1ULL << pins.ready;
@@ -65,12 +79,13 @@ bool EspSpiMaster::begin(const Pins& pins) {
   }
   gpio_isr_handler_add(static_cast<gpio_num_t>(pins.ready), readyIsr, this);
 
-  ESP_LOGI(TAG, "VSPI master: %d Hz, mode %d, SCK %d MOSI %d MISO %d CS %d READY %d", kClockHz, kMode, pins.sck,
+  ESP_LOGI(TAG, "VSPI master: %d Hz, mode %d, SCK %d MOSI %d MISO %d CS %d READY %d", clockHz_, kMode, pins.sck,
            pins.mosi, pins.miso, pins.cs, pins.ready);
   return true;
 }
 
 bool EspSpiMaster::transfer(const uint8_t* tx, uint8_t* rx, uint32_t timeoutMs) {
+  if (!dev_) return false;
   // READY (transport.md rule 1): the Teensy raises it in arm() and drops it
   // when CS falls, so after the previous transfer it is low until a fresh
   // reply is armed. Clear any old edge, then go if READY is already high,

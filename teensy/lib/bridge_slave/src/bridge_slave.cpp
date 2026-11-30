@@ -61,7 +61,9 @@ bool BridgeSlave::service() {
 
   Header h;
   const uint8_t* payload = nullptr;
-  if (decode(rx_, sizeof(rx_), h, payload) != DecodeError::None) {
+  const DecodeError e = decode(rx_, sizeof(rx_), h, payload);
+  linkTest_.received(e, h, payload);  // counts, and enters test mode on link.test
+  if (e != DecodeError::None) {
     // Garbage, a short transfer, or zeros for a missed one: count it, and
     // reply as usual so the link keeps moving.
     stats_.badFrames++;
@@ -108,6 +110,7 @@ void BridgeSlave::dispatch(const Header& h, const uint8_t* payload) {
     Message m;
     while (rd.next(m)) {
       if (m.type == msg::kHello) {
+        linkTest_.exit();  // a hello ends any link test
         stats_.handshakes++;
         resetBatches();
         linked_ = true;
@@ -335,6 +338,19 @@ void BridgeSlave::applyVoice(const Message& m) {
 }
 
 void BridgeSlave::buildReply() {
+  if (linkTest_.active()) {
+    // Test mode: the report and our own full-width link.test, nothing else.
+    uint8_t* payload = tx_ + kHeaderSize;
+    MessageWriter w(payload);
+    linkTest_.addReply(w);
+    Header h;
+    h.seq = seq_++;
+    h.rack = rxAccepted_;
+    h.len = static_cast<uint16_t>(w.size());
+    encodeTransfer(h, payload, tx_);
+    return;
+  }
+
   // Start our next batch if the last one is acked and errors are waiting.
   if (batchLen_ == 0 && pendingW_.size() > 0) {
     std::memcpy(batch_, pending_, pendingW_.size());

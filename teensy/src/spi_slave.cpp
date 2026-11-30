@@ -35,13 +35,7 @@ void SpiSlaveTransport::begin() {
   // LPSPI3 as a slave. PINCFG 3 swaps the data pins: SOUT (pin 26, wired to
   // the master's MOSI) is the input, SIN (pin 1, to the master's MISO) the
   // output. OUTCFG tri-states the output while CS is high.
-  LPSPI3_CR = LPSPI_CR_RST;
-  LPSPI3_CR = 0;
-  LPSPI3_CFGR1 = LPSPI_CFGR1_PINCFG(3) | LPSPI_CFGR1_OUTCFG;
-  LPSPI3_TCR = LPSPI_TCR_FRAMESZ(7) | (kCpol ? LPSPI_TCR_CPOL : 0) | (kCpha ? LPSPI_TCR_CPHA : 0);
-  LPSPI3_FCR = LPSPI_FCR_TXWATER(15) | LPSPI_FCR_RXWATER(0);  // keep TX full, drain RX at once
-  LPSPI3_DER = LPSPI_DER_TDDE | LPSPI_DER_RDDE;
-  LPSPI3_CR = LPSPI_CR_MEN;
+  configure();
 
   txDma_.begin(true);
   txDma_.disableOnCompletion();
@@ -49,6 +43,41 @@ void SpiSlaveTransport::begin() {
   rxDma_.begin(true);
   rxDma_.disableOnCompletion();
   rxDma_.triggerAtHardwareEvent(DMAMUX_SOURCE_LPSPI3_RX);
+}
+
+void SpiSlaveTransport::configure() {
+  LPSPI3_CR = LPSPI_CR_RST;
+  LPSPI3_CR = 0;
+  LPSPI3_CFGR1 = LPSPI_CFGR1_PINCFG(3) | LPSPI_CFGR1_OUTCFG;
+  LPSPI3_TCR = LPSPI_TCR_FRAMESZ(7) | ((mode_ & 2) ? LPSPI_TCR_CPOL : 0) | ((mode_ & 1) ? LPSPI_TCR_CPHA : 0);
+  LPSPI3_FCR = LPSPI_FCR_TXWATER(15) | LPSPI_FCR_RXWATER(0);  // keep TX full, drain RX at once
+  LPSPI3_DER = LPSPI_DER_TDDE | LPSPI_DER_RDDE;
+  LPSPI3_CR = LPSPI_CR_MEN;
+}
+
+bool SpiSlaveTransport::setMode(uint8_t mode) {
+  if (mode > 3) return false;
+  // Drop READY first, so the master can't start a transfer between the CS
+  // check and the reset below. Refuse if a transfer is under way, or one has
+  // completed but poll() hasn't returned it yet (rule 2: never lose an RX).
+  __disable_irq();
+  if (done_ || digitalReadFast(kCsPin) == LOW) {
+    __enable_irq();
+    return false;
+  }
+  digitalWriteFast(kReadyPin, LOW);
+  readyHigh_ = false;
+  readyLowAtMs_ = millis();
+  __enable_irq();
+  forcedLow_ = true;  // restart() holds READY low long enough for the master to see the edge
+  readyLowAtUs_ = micros();
+  if (digitalReadFast(kCsPin) == LOW) return false;  // the master was already starting: let it finish
+  txDma_.disable();
+  rxDma_.disable();
+  mode_ = mode;
+  configure();             // TCR is only safe to change with the module reset
+  if (armed_) restart();   // same reply, fresh DMA, READY up again
+  return true;
 }
 
 void SpiSlaveTransport::csIsr() {

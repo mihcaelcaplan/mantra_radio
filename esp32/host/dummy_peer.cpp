@@ -23,6 +23,7 @@
 #include <thread>
 
 #include "bridge/frame.h"
+#include "bridge/link_test.h"
 #include "bridge/message.h"
 #include "bridge/packer.h"
 #include "engine.h"
@@ -88,13 +89,17 @@ int main(int argc, char** argv) {
   bool sayHello = true;  // after (re)start, replies carry link.hello
   bool mismatch = false; // the master's major version differs: answer link.error 1 only
   uint16_t lastAccepted = 0;  // reliable batches: rack
+  bridge::LinkTestResponder linkTest;  // bench mode: answers link.test
   uint32_t batches = 0, streamStarts = 0;
   double nextStats = 0;
   uint64_t blocksDone = 0;
 
   auto buildReply = [&](bool withStats) {
     bridge::MessageWriter w(payload);
-    if (mismatch) {
+    if (linkTest.active()) {
+      linkTest.addReply(w);
+      withStats = false;
+    } else if (mismatch) {
       uint8_t* b = w.reserve(bridge::msg::kError, 4);
       if (b) { b[0] = 1; b[1] = static_cast<uint8_t>(version); bridge::putU16(b + 2, 0); }
       withStats = false;
@@ -156,8 +161,10 @@ int main(int argc, char** argv) {
       continue;
     }
     bridge::Header h;
-    const uint8_t* p;
-    if (bridge::decode(rx, sizeof(rx), h, p) != bridge::DecodeError::None) {
+    const uint8_t* p = nullptr;
+    const bridge::DecodeError de = bridge::decode(rx, sizeof(rx), h, p);
+    linkTest.received(de, h, p);
+    if (de != bridge::DecodeError::None) {
       ++crcErrors;
     } else if (h.version != version) {
       if (!mismatch) std::fprintf(stderr, "dummy_peer: version mismatch: master major %u, ours %u\n",
@@ -224,8 +231,8 @@ int main(int argc, char** argv) {
   const Engine::Stats& es = engine.stats();
   std::fprintf(stderr,
                "dummy_peer: done. blocks %u, underruns %u, drift -%u/+%u, fifo push drops %u, "
-               "bad frames %u, backstops %u, batches %u, stream starts %u\n",
+               "bad frames %u, backstops %u, batches %u, stream starts %u, link tests ok %u\n",
                es.blocks, es.underruns, es.dropped, es.repeated, pushDrops, crcErrors, link.backstops(),
-               batches, streamStarts);
+               batches, streamStarts, linkTest.counters().ok);
   return 0;
 }

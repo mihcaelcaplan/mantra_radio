@@ -19,7 +19,7 @@ run() {  # run NAME "peer args" "sim args"
   SIM=$?
   wait $PEER
   echo "--- $1"
-  grep -E "done|drift|reset|mismatch" build/sim.log | sed 's/^/  /'
+  grep -E "done|drift|reset|mismatch|linktest" build/sim.log | sed 's/^/  /'
 }
 
 streams_cleanly() {
@@ -48,6 +48,10 @@ run "version mismatch" "--version 2" "--burst 0"
 [ $SIM -ne 0 ] || fail "mismatched versions hand-shook"
 grep -q "version mismatch" build/sim.log || fail "mismatch not reported"
 grep -q "version mismatch" build/peer.log || fail "peer didn't see the mismatch"
+
+run "link test" "" "--link-test"
+[ $SIM -eq 0 ] || fail "link test"
+grep -q "linktest PASS" build/sim.log || fail "link test did not pass"
 
 [ $status -eq 0 ] && echo "check: ok"
 exit $status

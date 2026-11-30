@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "bridge/frame.h"
+#include "bridge/link_test.h"
 #include "bridge/message.h"
 #include "bridge/transport.h"
 #include "engine.h"
@@ -73,6 +74,12 @@ class BridgeSlave {
 
   // The master's link.hello has come and the handshake is done.
   bool linked() const { return linked_; }
+
+  // Bench bring-up (link.test, protocol.h): the master's first link.test
+  // switches to test mode until its next link.hello. In test mode every
+  // reply is only link.test_report plus our own full-width link.test.
+  bool linkTestActive() const { return linkTest_.active(); }
+  const bridge::msg::LinkTestCounters& linkTest() const { return linkTest_.counters(); }
   const Stats& stats() const { return stats_; }
 
  private:
@@ -121,5 +128,6 @@ class BridgeSlave {
   bool streaming_ = false;  // stream.control start; stop restores saved_
   Engine::Source saved_ = Engine::Source::Silence;
 
+  bridge::LinkTestResponder linkTest_;
   Stats stats_;
 };

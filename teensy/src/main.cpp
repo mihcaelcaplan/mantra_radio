@@ -8,6 +8,7 @@
 // Serial commands (115200 baud):
 //   f  synth source     t  tone source     s  stream source (bridge fifo)
 //   0  silence          +  volume up       -  volume down     ?  stats
+//   m  next SPI mode for the bridge (0-3), for bench bring-up
 //
 // USB MIDI (USB type Serial + MIDI + Audio) plays the synth.
 //
@@ -17,7 +18,13 @@
 //
 // Build with -D MANTRA_METER (`pio run -e teensy41_meter`) to print, once a
 // second, the cycles each render() takes (min/avg/max, and % of the block's
-// time) and the free heap.
+// time) and the free heap. Build with -D MANTRA_LINKTEST
+// (`pio run -e teensy41_linktest`) to print the bridge link test's counters
+// once a second while the ESP32 runs it. -D MANTRA_SPI_MODE=n sets the
+// starting SPI mode.
+//
+// About 2 s after boot, once USB serial is up, one `boot:` line sums up the
+// numbers a first bench session needs.
 #include <Arduino.h>
 #include <Audio.h>
 #include <malloc.h>
@@ -147,6 +154,8 @@ static void printMeter() {
 }
 #endif
 
+static void printLinkTest();
+
 static void printStats() {
   AudioNoInterrupts();
   Engine::Stats st = engine.stats();
@@ -167,6 +176,8 @@ static void printStats() {
                 (unsigned long)b.duplicates, (unsigned long)b.resets, (unsigned long)b.audioFrames,
                 (unsigned long)b.audioDropped, (unsigned long)b.midiEvents, (unsigned long)b.busy,
                 (unsigned long)b.badMessages, (unsigned long)t.backstops, (unsigned long)t.strays);
+  const bridge::msg::LinkTestCounters& k = bridgeSlave.linkTest();
+  if (bridgeSlave.linkTestActive() || k.ok || k.crcErrors || k.patternErrors) printLinkTest();
 }
 
 void setup() {
@@ -187,13 +198,39 @@ void setup() {
 #endif
 }
 
-// The effects allocate their buffers when `synth` is constructed, before
-// setup() and before USB serial is up. If that failed they stay off (the
-// synth still plays): say so as soon as someone is listening, and in `?`.
-static void reportEffects() {
-  static bool reported = false;
-  if (reported || !Serial) return;
-  reported = true;
+static void printLinkTest() {
+  const bridge::msg::LinkTestCounters& k = bridgeSlave.linkTest();
+  const SpiSlaveTransport::Stats& t = spiLink.stats();
+  Serial.printf("linktest %s: ok %lu  crc %lu  pattern %lu  missed %lu  dup %lu  last %lu  |  spi mode %u  "
+                "transfers %lu (short %lu)  backstops %lu  strays %lu\n",
+                bridgeSlave.linkTestActive() ? "running" : "stopped", (unsigned long)k.ok,
+                (unsigned long)k.crcErrors, (unsigned long)k.patternErrors, (unsigned long)k.missed,
+                (unsigned long)k.duplicates, (unsigned long)k.lastCounter, spiLink.mode(),
+                (unsigned long)t.transfers, (unsigned long)t.short_, (unsigned long)t.backstops,
+                (unsigned long)t.strays);
+}
+
+static void nextSpiMode() {
+  const uint8_t m = (spiLink.mode() + 1) & 3;
+  if (spiLink.setMode(m))
+    Serial.printf("spi mode %u (CPOL %u, CPHA %u); set the ESP32 to match\n", m, m >> 1, m & 1);
+  else
+    Serial.println("spi mode unchanged: a transfer was in progress, try again");
+}
+
+// One line, ~2 s after boot once USB serial is up: what a first bench
+// session needs. The effects allocate their buffers when `synth` is
+// constructed, before setup() and before serial is up; if that failed they
+// stay off (the synth still plays), and this says so loudly.
+static void bootSummary() {
+  static bool done = false;
+  if (done || !Serial || millis() < 2000) return;
+  done = true;
+  Serial.printf("boot: cpu %.1f%% of a %.0f us block (max), audio blocks %u, heap free %u, effects %s, "
+                "spi mode %u, bridge %s\n",
+                AudioProcessorUsageMax(), AUDIO_BLOCK_SAMPLES * 1e6f / AUDIO_SAMPLE_RATE_EXACT,
+                AudioMemoryUsageMax(), (unsigned)freeHeap(), synth.effectsOk() ? "ok" : "OFF",
+                spiLink.mode(), bridgeSlave.linked() ? "linked" : "waiting");
   if (!synth.effectsOk())
     Serial.printf("ERROR: effects off, their buffers didn't fit in the heap (%u B free)\n", (unsigned)freeHeap());
 }
@@ -202,7 +239,14 @@ void loop() {
   // The bridge first: loop() must come round once per 2.9 ms audio block
   // while streaming, and nothing on this path blocks or prints.
   bridgeSlave.service();
-  reportEffects();
+  bootSummary();
+#ifdef MANTRA_LINKTEST
+  static elapsedMillis sinceLinkTest;
+  if (sinceLinkTest >= 1000) {
+    sinceLinkTest = 0;
+    if (bridgeSlave.linkTestActive()) printLinkTest();
+  }
+#endif
 #ifdef MANTRA_METER
   static elapsedMillis sinceMeter;
   if (sinceMeter >= 1000) {
@@ -220,6 +264,7 @@ void loop() {
       case '+': setVolume(volume + 0.05f); break;
       case '-': setVolume(volume - 0.05f); break;
       case '?': printStats(); break;
+      case 'm': nextSpiMode(); break;
       default: break;
     }
   }

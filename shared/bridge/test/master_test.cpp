@@ -5,6 +5,7 @@
 #include <cstring>
 #include <vector>
 
+#include "bridge/link_test.h"
 #include "bridge/loopback.h"
 #include "bridge/master.h"
 #include "bridge/packer.h"
@@ -273,6 +274,154 @@ void testVersionRecovery() {
   CHECK(rig.slave.audioFrames > 0);
 }
 
+// ---- link.test
+
+void testPrbs() {
+  uint8_t body[200];
+  msg::encodeLinkTest(42, body, sizeof(body));
+  Message m;
+  m.type = msg::kLinkTest;
+  m.n = sizeof(body);
+  m.body = body;
+  uint32_t c = 0;
+  CHECK(msg::checkLinkTest(m, c) && c == 42);
+  body[150] ^= 0x01;
+  CHECK(!msg::checkLinkTest(m, c));
+  body[150] ^= 0x01;
+  putU32(body, 43);  // counter doesn't match its fill
+  CHECK(!msg::checkLinkTest(m, c));
+  // Different counters give different fills.
+  uint8_t a[64], b[64];
+  msg::testFill(1, a, sizeof(a));
+  msg::testFill(2, b, sizeof(b));
+  CHECK(std::memcmp(a, b, sizeof(a)) != 0);
+
+  msg::LinkTestCounters k;
+  k.received(true, 5);
+  k.received(true, 6);
+  k.received(true, 9);   // 7, 8 missed
+  k.received(true, 9);   // duplicate
+  k.received(false, 0);  // pattern error
+  CHECK(k.ok == 4 && k.missed == 2 && k.duplicates == 1 && k.patternErrors == 1 && k.lastCounter == 9);
+}
+
+// A link-test slave over LoopbackLink: poll, count, reply (arm after poll).
+struct TestSlave {
+  explicit TestSlave(LoopbackLink& l) : link(l) {}
+  LoopbackLink& link;
+  LinkTestResponder lt;
+  uint8_t reply[kTransferSize] = {};
+  uint16_t seq = 0;
+  void arm() {
+    uint8_t pl[kMaxPayload];
+    MessageWriter w(pl);
+    if (lt.active()) lt.addReply(w);
+    Header h;
+    h.seq = seq++;
+    h.len = static_cast<uint16_t>(w.size());
+    encodeTransfer(h, pl, reply);
+    link.slave().arm(reply);
+  }
+  void service() {
+    uint8_t rx[kTransferSize];
+    if (!link.slave().poll(rx)) return;
+    Header h;
+    const uint8_t* p = nullptr;
+    lt.received(decode(rx, sizeof(rx), h, p), h, p);
+    arm();
+  }
+};
+
+struct LinkFaults {
+  uint32_t corruptMS = 0xFFFFFFFF, corruptSM = 0xFFFFFFFF, dropMS = 0xFFFFFFFF;
+};
+bool linkFault(LoopbackLink::Dir d, uint8_t* buf, size_t, uint32_t k, void* ctx) {
+  auto* f = static_cast<LinkFaults*>(ctx);
+  if (d == LoopbackLink::Dir::MasterToSlave && k == f->dropMS) return false;
+  if (d == LoopbackLink::Dir::MasterToSlave && k == f->corruptMS) buf[500] ^= 0x10;  // inside the fill
+  if (d == LoopbackLink::Dir::SlaveToMaster && k == f->corruptSM) buf[700] ^= 0x10;
+  return true;
+}
+
+void testLinkTestClean() {
+  LoopbackLink link;
+  TestSlave slave(link);
+  slave.arm();
+  std::vector<int16_t> hold(2 * 64);
+  Master::Config cfg;
+  cfg.hold = hold.data();
+  cfg.holdFrames = 64;
+  cfg.linkTest = true;
+  Master m(link.master(), cfg);
+  for (int i = 0; i < 200; ++i) {
+    CHECK(m.poll(i * 0.001) == Master::Result::Transferred);
+    slave.service();
+  }
+  CHECK(m.linkTestSent() == 200);
+  CHECK(!m.linked());  // no handshake in test mode
+  const msg::LinkTestCounters& rx = m.linkTestReceived();
+  CHECK(rx.ok == 199);  // the first reply predates test mode (one-transfer lag)
+  CHECK(rx.crcErrors == 0 && rx.patternErrors == 0 && rx.missed == 0 && rx.duplicates == 0);
+  const msg::LinkTestCounters* rep = m.linkTestReport();
+  CHECK(rep && rep->ok == 199 && rep->crcErrors == 0 && rep->patternErrors == 0 && rep->missed == 0);
+  CHECK(slave.lt.counters().ok == 200);
+
+  // A step reset clears ours and the stored report; the slave runs on.
+  m.resetLinkTest();
+  CHECK(m.linkTestSent() == 0 && m.linkTestReceived().ok == 0 && m.linkTestReport() == nullptr);
+  m.poll(1.0);
+  slave.service();
+  CHECK(m.linkTestReport() && m.linkTestReport()->ok == 200);
+}
+
+void testLinkTestFaults() {
+  LoopbackLink link;
+  LinkFaults f;
+  f.corruptMS = 50;   // master's frame 50 arrives with a bad CRC
+  f.corruptSM = 80;   // slave's reply in transfer 80 arrives bad
+  f.dropMS = 120;     // transfer 120 never reaches the slave (zeros)
+  link.setFault(linkFault, &f);
+  TestSlave slave(link);
+  slave.arm();
+  std::vector<int16_t> hold(2 * 64);
+  Master::Config cfg;
+  cfg.hold = hold.data();
+  cfg.holdFrames = 64;
+  cfg.linkTest = true;
+  Master m(link.master(), cfg);
+  for (int i = 0; i < 200; ++i) {
+    m.poll(i * 0.001);
+    slave.service();
+  }
+  const msg::LinkTestCounters& sl = slave.lt.counters();
+  CHECK(sl.crcErrors == 2);  // frame 50 corrupt, frame 120 zeros
+  CHECK(sl.missed == 2);     // their counters are gaps
+  CHECK(sl.ok == 198);
+  CHECK(sl.patternErrors == 0);
+  const msg::LinkTestCounters& rx = m.linkTestReceived();
+  CHECK(rx.crcErrors == 1);  // reply 80
+  CHECK(rx.missed == 1);
+  CHECK(rx.ok == 198);       // 199 test replies (the first predates test mode), minus corrupt reply 80
+  CHECK(m.linkTestReport() && m.linkTestReport()->crcErrors == 2);
+}
+
+void testLinkTestExitOnHello() {
+  LinkTestResponder lt;
+  uint8_t pl[kMaxPayload];
+  MessageWriter w(pl);
+  msg::encodeLinkTest(0, w.reserve(msg::kLinkTest, 100), 100);
+  Header h;
+  h.len = static_cast<uint16_t>(w.size());
+  lt.received(DecodeError::None, h, pl);
+  CHECK(lt.active());
+  lt.received(DecodeError::BadCrc, h, nullptr);
+  CHECK(lt.counters().crcErrors == 1);
+  lt.exit();
+  CHECK(!lt.active());
+  lt.received(DecodeError::BadCrc, h, nullptr);  // outside test mode: not counted
+  CHECK(lt.counters().crcErrors == 1);
+}
+
 void testNoPeer() {
   // Nothing armed: every transfer fails (READY timeout), nothing breaks.
   LoopbackLink link;
@@ -302,6 +451,10 @@ int main() {
   testPeerReset();
   testStaleHelloIsNotReset();
   testVersionRecovery();
+  testPrbs();
+  testLinkTestClean();
+  testLinkTestFaults();
+  testLinkTestExitOnHello();
   testNoPeer();
   if (failures) {
     std::fprintf(stderr, "master_test: %d of %d checks failed\n", failures, checks);

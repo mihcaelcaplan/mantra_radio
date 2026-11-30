@@ -17,6 +17,8 @@ enum Type : uint8_t {
   kHello = 0x01,         // M, S  U
   kError = 0x02,         // M, S  R (code 1: U)
   kLog = 0x03,           // S     U
+  kLinkTest = 0x04,      // M, S  U  bench bring-up: counter + PRBS fill
+  kLinkTestReport = 0x05,// S     U  slave's link.test receive counters
   kAudioFrames = 0x10,   // M     U
   kStreamControl = 0x11, // M     R
   kMidiEvent = 0x20,     // M     R
@@ -57,6 +59,102 @@ inline void encodeClock(uint64_t samples, uint8_t* b) {
 inline bool decodeClock(const Message& m, uint64_t& samples) {
   if (m.n < kSimClockSize) return false;
   samples = getU32(m.body) | (static_cast<uint64_t>(getU32(m.body + 4)) << 32);
+  return true;
+}
+
+// ---- link.test (bench bring-up, before any audio)
+//
+// Proves the SPI link, its mode and clock with full-width frames. Body:
+//   u32 counter   sender's test frame number, +1 per frame
+//   u32 reserved  0
+//   fill          n - 8 bytes of PRBS seeded by the counter (testFill)
+// Needs no handshake. A slave that receives link.test is in test mode: each
+// reply carries its own link.test (its own counter, fill to the space left)
+// and a link.test_report. The receiver of a link.test checks it with
+// testCheck() and counts: ok, pattern errors (good CRC, wrong bytes), and
+// missed / duplicate counters (gaps; a repeat = a stale or re-sent buffer).
+// Frames with a bad CRC are counted by the receiver as CRC errors.
+constexpr uint16_t kLinkTestHeader = 8;
+
+// xorshift32, seeded from the counter (never 0). Byte i of the fill is the
+// low byte of the (i+1)th state.
+inline void testFill(uint32_t counter, uint8_t* out, size_t n) {
+  uint32_t x = counter * 0x9E3779B9u + 0x6D2B79F5u;
+  if (x == 0) x = 1;
+  for (size_t i = 0; i < n; ++i) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    out[i] = static_cast<uint8_t>(x);
+  }
+}
+// Writes a link.test body of n bytes (n >= kLinkTestHeader).
+inline void encodeLinkTest(uint32_t counter, uint8_t* b, size_t n) {
+  putU32(b, counter);
+  putU32(b + 4, 0);
+  testFill(counter, b + kLinkTestHeader, n - kLinkTestHeader);
+}
+// True if the body is long enough and its fill matches its counter.
+inline bool checkLinkTest(const Message& m, uint32_t& counter) {
+  if (m.n < kLinkTestHeader) return false;
+  counter = getU32(m.body);
+  const size_t n = m.n - kLinkTestHeader;
+  uint32_t x = counter * 0x9E3779B9u + 0x6D2B79F5u;
+  if (x == 0) x = 1;
+  for (size_t i = 0; i < n; ++i) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if (m.body[kLinkTestHeader + i] != static_cast<uint8_t>(x)) return false;
+  }
+  return true;
+}
+
+// Receive-side counters for link.test, kept by both ends.
+struct LinkTestCounters {
+  uint32_t ok = 0;             // link.test received, pattern correct
+  uint32_t crcErrors = 0;      // frames with a bad CRC / magic / length
+  uint32_t patternErrors = 0;  // good CRC, wrong fill or too short
+  uint32_t missed = 0;         // counter gaps (frames that never arrived)
+  uint32_t duplicates = 0;     // same counter again (stale or re-sent)
+  uint32_t lastCounter = 0;
+  bool any = false;            // lastCounter valid
+
+  // Call for every link.test received in a good frame.
+  void received(bool patternOk, uint32_t counter) {
+    if (!patternOk) {
+      ++patternErrors;
+      return;
+    }
+    ++ok;
+    if (any) {
+      if (counter == lastCounter) ++duplicates;
+      else if (counter > lastCounter + 1) missed += counter - lastCounter - 1;
+    }
+    lastCounter = counter;
+    any = true;
+  }
+};
+
+// ---- link.test_report (24 bytes, slave -> master): the slave's counters.
+constexpr uint16_t kLinkTestReportSize = 24;
+inline void encode(const LinkTestCounters& c, uint8_t* b) {
+  putU32(b, c.ok);
+  putU32(b + 4, c.crcErrors);
+  putU32(b + 8, c.patternErrors);
+  putU32(b + 12, c.missed);
+  putU32(b + 16, c.duplicates);
+  putU32(b + 20, c.lastCounter);
+}
+inline bool decode(const Message& m, LinkTestCounters& c) {
+  if (m.n < kLinkTestReportSize) return false;
+  c.ok = getU32(m.body);
+  c.crcErrors = getU32(m.body + 4);
+  c.patternErrors = getU32(m.body + 8);
+  c.missed = getU32(m.body + 12);
+  c.duplicates = getU32(m.body + 16);
+  c.lastCounter = getU32(m.body + 20);
+  c.any = true;
   return true;
 }
 

@@ -47,11 +47,12 @@ struct Options {
   double seconds = 10;
   bool quiet = false;
   bool virt = false;
+  bool linkTest = false;
 };
 
 void usage() {
   std::fprintf(stderr,
-               "usage: esp32_sim [--sock PATH] [--in FILE.wav] [--burst MS] [--seconds S] [--quiet] [--virtual]\n");
+               "usage: esp32_sim [--sock PATH] [--in FILE.wav] [--burst MS] [--seconds S] [--quiet] [--virtual] [--link-test]\n");
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -70,6 +71,7 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--seconds") { const char* v = val("--seconds"); if (!v) return false; o.seconds = std::atof(v); }
     else if (a == "--quiet") o.quiet = true;
     else if (a == "--virtual") o.virt = true;
+    else if (a == "--link-test") o.linkTest = true;
     else { usage(); return false; }
   }
   return true;
@@ -137,6 +139,7 @@ int main(int argc, char** argv) {
   cfg.build = "esp32_sim";
   cfg.log = logLine;
   if (opt.virt) cfg.hook = addClock;
+  cfg.linkTest = opt.linkTest;
   bridge::Master master(link, cfg);
 
   using clock = std::chrono::steady_clock;
@@ -188,6 +191,25 @@ int main(int argc, char** argv) {
                      unsigned(p->crcErrors));
       std::fprintf(stderr, "\n");
     }
+  }
+
+  if (opt.linkTest) {  // the firmware's link-test line, for one step
+    const bridge::msg::LinkTestCounters& rx = master.linkTestReceived();
+    const bridge::msg::LinkTestCounters* rep = master.linkTestReport();
+    const uint32_t sent = master.linkTestSent();
+    const bool ok = rep && rep->crcErrors == 0 && rep->patternErrors == 0 && rep->missed == 0 &&
+                    rep->ok + 2 >= sent * 95 / 100 && rx.crcErrors == 0 && rx.patternErrors == 0 &&
+                    rx.missed == 0 && rx.ok >= sent * 95 / 100 && sent > 0;
+    std::fprintf(stderr, "esp32_sim: linktest %s  sent %u | ", ok ? "PASS" : "FAIL", unsigned(sent));
+    if (rep)
+      std::fprintf(stderr, "teensy ok %u crc %u pattern %u missed %u dup %u", unsigned(rep->ok),
+                   unsigned(rep->crcErrors), unsigned(rep->patternErrors), unsigned(rep->missed),
+                   unsigned(rep->duplicates));
+    else
+      std::fprintf(stderr, "teensy no report");
+    std::fprintf(stderr, " | esp32 ok %u crc %u pattern %u missed %u dup %u\n", unsigned(rx.ok),
+                 unsigned(rx.crcErrors), unsigned(rx.patternErrors), unsigned(rx.missed), unsigned(rx.duplicates));
+    return ok ? 0 : 1;
   }
 
   const bridge::Master::Stats& s = master.stats();

@@ -36,10 +36,11 @@
 //  - With the ESP32 sending link.hello, `?` shows transfers rising and
 //    bad frames at 0; then the ESP32 reports "handshake ok".
 //  - Data lines: if every frame fails decode, check the PINCFG swap and the
-//    SPI mode (kCpol/kCpha) against the master.
+//    SPI mode against the master: serial `m` steps through modes 0-3 live,
+//    or build with -D MANTRA_SPI_MODE=n.
 //  - CPHA 0 with a 1024-byte frame under one CS: if bytes after the first
 //    are wrong, the LPSPI may want CS to toggle per word in CPHA 0 slave
-//    mode; try mode 1 on both sides.
+//    mode; try mode 1 on both sides (`m`, then set the ESP32 to match).
 //  - Unplug the ESP32 mid-transfer: `?` shows a backstop and READY returns.
 #pragma once
 
@@ -52,9 +53,14 @@ class SpiSlaveTransport : public bridge::SlaveTransport {
  public:
   static constexpr uint8_t kCsPin = 0;
   static constexpr uint8_t kReadyPin = 2;
-  // SPI mode, which must match the ESP32 master: CPOL 0, CPHA 0 (mode 0).
-  static constexpr bool kCpol = false;
-  static constexpr bool kCpha = false;
+  // SPI mode 0-3 (bit 1 CPOL, bit 0 CPHA); must match the ESP32 master.
+  // The default comes from -D MANTRA_SPI_MODE (0 if unset); setMode()
+  // changes it at run time for the bench.
+#ifndef MANTRA_SPI_MODE
+#define MANTRA_SPI_MODE 0
+#endif
+  static constexpr uint8_t kDefaultMode = MANTRA_SPI_MODE;
+  static_assert(kDefaultMode <= 3, "MANTRA_SPI_MODE is 0..3");
 
   struct Stats {
     uint32_t transfers = 0;  // completed (CS rose)
@@ -69,6 +75,12 @@ class SpiSlaveTransport : public bridge::SlaveTransport {
   // before the first arm().
   void begin();
 
+  // Switches SPI mode between transfers. READY drops first; false (mode
+  // unchanged) if a transfer is under way or a completed one hasn't been
+  // poll()ed yet. Re-arms the same reply, so the link carries on.
+  bool setMode(uint8_t mode);
+  uint8_t mode() const { return mode_; }
+
   void arm(const uint8_t* tx) override;
   bool poll(uint8_t* rx) override;
 
@@ -79,6 +91,9 @@ class SpiSlaveTransport : public bridge::SlaveTransport {
   static void csIsr();
   void restart();  // DMA from byte 0 of the TX buffer, FIFOs flushed, READY up
 
+  void configure();  // LPSPI3 registers for mode_ (module left enabled)
+
+  uint8_t mode_ = kDefaultMode;
   DMAChannel txDma_;
   DMAChannel rxDma_;
   volatile bool armed_ = false;       // a reply is set up (arm() since the last poll)
