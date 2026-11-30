@@ -23,7 +23,7 @@ Plan: run both firmwares, and the SPI bridge between them, as normal programs on
 - **Bridge:** framing, message types, CRC and flow control in plain C++, shared by both sides. It talks only to a small `Transport` interface.
 - **Transport:** one version backed by real SPI, one backed by a socket or in-memory queue.
 - **ESP32 on host:** a WAV file stands in for Bluetooth audio. Real sockets run the web server.
-- **Teensy on host:** the Teensy Audio library is mostly portable C++ and runs unchanged. Only the I2S output is swapped out (see below).
+- **Teensy on host:** the audio engine (`teensy/lib/engine`) is plain C++ and doesn't use the Teensy Audio library, so it runs unchanged. On the board, a small `AudioStream` node in `teensy/src/main.cpp` calls it from the audio interrupt. On host, `teensy/host/main.cpp` calls it on a simulated I2S clock (see below).
 
 ## Audio out: cut at I2S
 
@@ -39,6 +39,26 @@ On the board, the Teensy sends audio to the SGTL5000 codec over I2S, and sets vo
   ```
 
   Add `| tee out.raw` before the player to keep a recording for tests.
+
+## Running the Teensy sim
+
+```sh
+make -C teensy/host test        # engine unit tests (ASan + UBSan)
+make -C teensy/host run         # 440 Hz tone through ffplay
+teensy/host/build/teensy_sim --in song.wav --ppm 200 \
+  | ffplay -f s16le -ar 44100 -ch_layout stereo -nodisp -
+```
+
+| Option        | Meaning                                                          |
+|---------------|------------------------------------------------------------------|
+| `--in FILE`   | Stream source: WAV or raw PCM (s16le, stereo, 44.1 kHz) stands in for the bridge |
+| `--ppm N`     | Run the producer clock N ppm fast (or slow, if negative)        |
+| `--tone HZ`   | Tone frequency when there's no `--in` (default 440)             |
+| `--volume V`  | Stub codec volume, 0..1 (default 0.5)                           |
+| `--seconds S` | Stop after S seconds                                            |
+| `--fast`      | Don't pace output in real time, for tests and recordings        |
+
+Stats print to stderr at exit: underruns, frames dropped or repeated for drift, and frames the fifo couldn't fit.
 
 ## Rules
 
