@@ -9,3 +9,7 @@
 
 # OS
 .DS_Store
+
+# ESP-IDF (PlatformIO generates sdkconfig.<env>; commit sdkconfig.defaults instead)
+sdkconfig.*
+!sdkconfig.defaults
