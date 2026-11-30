@@ -156,15 +156,14 @@ void Env::update(const int r[4], const int l[4], int ol, int rate_scaling) {
   }
   outlevel_ = ol;
   rate_scaling_ = rate_scaling;
-  if ( down_ ) {
-    // for now we simply reset ourselves at level 3
-    int newlevel = levels_[2];
-    int actuallevel = scaleoutlevel(newlevel) >> 1;
-    actuallevel = (actuallevel << 6) - 4256;
-    actuallevel = actuallevel < 16 ? 16 : actuallevel;
-    targetlevel_ = actuallevel << 16;
-    advance(2);
-  }
+  // mantra radio: re-aim the stage the note is in, from where it is now.
+  // Upstream sent every held note to stage 3, which cut attacks short and
+  // left releasing notes on their old rate. Stage 3 while held is the
+  // sustain hold; re-aim it so a sustain change glides there at rate 3.
+  if (down_)
+    advance(ix_ < 2 ? ix_ : 2);
+  else if (ix_ == 3)
+    advance(3);
 }
 
 void Env::getPosition(char *step) {

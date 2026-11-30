@@ -1,4 +1,5 @@
-// Lock-free single-producer / single-consumer queue of MIDI events.
+// Lock-free single-producer / single-consumer queue of MIDI events (or any
+// trivially copyable T, e.g. SynthSource's setting changes).
 //
 // Producer: the main loop (USB MIDI, bridge). Consumer: the audio callback,
 // which drains it at the start of each block. If USB and the bridge are ever
@@ -14,13 +15,13 @@
 
 namespace midi {
 
-template <size_t N>
+template <size_t N, typename T = Event>
 class EventQueue {
   static_assert(N > 0 && (N & (N - 1)) == 0, "capacity must be a power of two");
 
  public:
   // Producer side. False if full (event dropped).
-  bool push(const Event& e) {
+  bool push(const T& e) {
     uint32_t h = head_.load(std::memory_order_relaxed);
     uint32_t t = tail_.load(std::memory_order_acquire);
     if (h - t >= N) {
@@ -33,7 +34,7 @@ class EventQueue {
   }
 
   // Consumer side. False if empty.
-  bool pop(Event& e) {
+  bool pop(T& e) {
     uint32_t t = tail_.load(std::memory_order_relaxed);
     uint32_t h = head_.load(std::memory_order_acquire);
     if (h == t) return false;
@@ -48,7 +49,7 @@ class EventQueue {
   uint32_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
 
  private:
-  Event buf_[N];
+  T buf_[N];
   std::atomic<uint32_t> head_{0};
   std::atomic<uint32_t> tail_{0};
   std::atomic<uint32_t> dropped_{0};
