@@ -2,19 +2,24 @@
 //
 // Owns the synth and two queues: MIDI events, and sound settings. Both are
 // filled from the main loop and applied by render() in the audio context at
-// the start of the next block (settings first). Mono synth, copied to both
-// channels.
+// the start of the next block (settings first). The synth is mono; the
+// effects (chorus, delay, reverb, from lib/fx) run after it in stereo.
 //
 // The sound settings mirror FmSynth's (see fm_synth.h for units), but are
 // safe to call from the main loop:
 //   synth.setAdsr(0.01f, 0.3f, 0.6f, 0.8f);
 //   synth.setFilter(1200.0f, 0.3f);
+//   synth.setReverb(0.7f, 0.3f);
+//
+// MIDI CCs, besides the synth's own (see FmSynth::controlChange):
+//   91 reverb level, 93 chorus depth, 94 delay level.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #include "engine.h"
+#include "effects.h"
 #include "event_queue.h"
 #include "fm_synth.h"
 #include "midi_event.h"
@@ -27,13 +32,20 @@ class SynthSource : public BlockRenderer {
 
   // A setting change on its way to the audio context.
   struct Setting {
-    enum class Kind : uint8_t { Adsr, ClearAdsr, Filter, Brightness, Vibrato, Tremolo, Glide, Mono, Tune };
+    enum class Kind : uint8_t {
+      Adsr, ClearAdsr, Filter, Brightness, Vibrato, Tremolo, Glide, Mono, Tune,
+      Algorithm, Feedback, Chorus, Delay, DelaySync, Tempo, Reverb
+    };
     Kind kind;
     float v[4];
   };
   using SettingQueue = midi::EventQueue<32, Setting>;
 
-  explicit SynthSource(uint32_t sampleRate = Engine::kSampleRate) : synth_(sampleRate) {}
+  // Allocates the effect buffers (about 380 KB, on the heap): construct at
+  // startup, not in the audio context.
+  static constexpr float kMaxDelaySeconds = 1.5f;
+  explicit SynthSource(uint32_t sampleRate = Engine::kSampleRate)
+      : synth_(sampleRate), chorus_(sampleRate), delay_(sampleRate, kMaxDelaySeconds), reverb_(sampleRate) {}
 
   // Producer side (main loop). False if the queue is full.
   bool post(const midi::Event& e) { return queue_.push(e); }
@@ -52,6 +64,29 @@ class SynthSource : public BlockRenderer {
   bool setGlide(float secondsPerOctave) { return set(Setting::Kind::Glide, secondsPerOctave); }
   bool setMono(bool on) { return set(Setting::Kind::Mono, on ? 1.0f : 0.0f); }
   bool setTune(float semitones) { return set(Setting::Kind::Tune, semitones); }
+  bool setAlgorithm(int algorithm) { return set(Setting::Kind::Algorithm, static_cast<float>(algorithm)); }
+  bool setFeedback(int amount) { return set(Setting::Kind::Feedback, static_cast<float>(amount)); }
+
+  // Effects, in this order after the synth. Each is off at level 0.
+  //   chorus: rate Hz, depth 0..1 (stereo widening)
+  //   delay:  seconds (up to 1.5), feedback 0..0.95, echo level 0..1
+  //           or, like Ableton's Simple Delay, a time per side in 16th
+  //           notes at the tempo: setDelaySync(3, 4, 0.4f, 0.3f) is a
+  //           dotted eighth left, a quarter right. Longer than 1.5 s clamps.
+  //   reverb: size 0..1 (decay), reverb level 0..1
+  bool setChorus(float rateHz, float depth) { return set(Setting::Kind::Chorus, rateHz, depth); }
+  bool setDelay(float seconds, float feedback, float level) {
+    return set(Setting::Kind::Delay, seconds, feedback, level);
+  }
+  bool setDelaySync(float leftSixteenths, float rightSixteenths, float feedback, float level) {
+    return set(Setting::Kind::DelaySync, leftSixteenths, rightSixteenths, feedback, level);
+  }
+  bool setTempo(float bpm) { return set(Setting::Kind::Tempo, bpm); }
+  bool setReverb(float size, float level) { return set(Setting::Kind::Reverb, size, level); }
+
+  // False if an effect couldn't allocate its buffers at construction. The
+  // synth still plays; that effect stays off. Report it at startup.
+  bool effectsOk() const { return chorus_.ok() && delay_.ok() && reverb_.ok(); }
 
   // Listen on one channel (0..15), or kOmni for all.
   void setChannel(uint8_t ch) { channel_ = ch; }
@@ -71,8 +106,14 @@ class SynthSource : public BlockRenderer {
   }
   void apply(const midi::Event& e);
   void apply(const Setting& s);
+  void syncDelay();  // sixteenths at the tempo -> delay times
 
   FmSynth synth_;
+  fx::Chorus chorus_;
+  fx::Delay delay_;
+  fx::Reverb reverb_;
+  float bpm_ = 120.0f;
+  float sixteenths_[2] = {0.0f, 0.0f};  // 0: delay set in seconds
   Queue queue_;
   SettingQueue settings_;
   uint8_t channel_ = kOmni;

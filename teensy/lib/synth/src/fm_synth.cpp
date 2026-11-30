@@ -11,6 +11,7 @@ namespace {
 // blocks are 21 bytes, OP6 first.
 constexpr int kOpSize = 21;
 constexpr int kAlgorithm = 134;
+constexpr int kFeedback = 135;
 constexpr int kLfoSpeed = 137;
 constexpr int kLfoDelay = 138;
 constexpr int kLfoPitchDepth = 139;
@@ -19,15 +20,15 @@ constexpr int kLfoWave = 142;
 constexpr int kLfoPitchSens = 143;
 constexpr int kLfoSine = 4;
 
-// Carrier operators per algorithm, bit i = operator block i (OP6 = bit 0).
-// Generated from FmCore::algorithms: ops whose flags & 7 == OUT_BUS_ADD.
-// (FmCore::get_carrier_operators also counts ops that add into a bus.)
-constexpr uint8_t kCarriers[32] = {
-    0x28, 0x28, 0x24, 0x24, 0x2a, 0x2a, 0x28, 0x28, 0x28, 0x24, 0x24,
-    0x28, 0x28, 0x28, 0x28, 0x20, 0x20, 0x20, 0x26, 0x34, 0x36, 0x2e,
-    0x36, 0x3e, 0x3e, 0x34, 0x34, 0x29, 0x3a, 0x39, 0x3e, 0x3f};
-
 float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// How far apart two positive values are, as a ratio >= 1. Ranks candidates
+// the same as |log(a / b)| without calling log: these searches run in the
+// audio interrupt.
+double ratioErr(double a, double b) {
+  a += 1e-4, b += 1e-4;
+  return a > b ? a / b : b / a;
+}
 
 // ---- Envelope timing, from the arithmetic in dexed/env.cpp. Levels are in
 // the envelope's own units: Q24 log2 (1 << 24 is one doubling, 6.02 dB).
@@ -55,7 +56,7 @@ int fallRate(double distance, float seconds) {
   double bestErr = 1e30;
   for (int r = 0; r <= 99; ++r) {
     double t = distance / envInc(r) * kStep;
-    double err = std::fabs(std::log((t + 1e-4) / (seconds + 1e-4)));
+    double err = ratioErr(t, seconds);
     if (err < bestErr) bestErr = err, best = r;
   }
   return best;
@@ -82,7 +83,7 @@ int riseRate(double target, float seconds) {
   double bestErr = 1e30;
   for (int r = 0; r <= 99; ++r) {
     double t = riseTime(r, target);
-    double err = std::fabs(std::log((t + 1e-4) / (seconds + 1e-4)));
+    double err = ratioErr(t, seconds);
     if (err < bestErr) bestErr = err, best = r;
   }
   return best;
@@ -219,7 +220,7 @@ void FmSynth::setVolume(float v) {
 }
 
 void FmSynth::setPolyphony(uint8_t n) { dx_->setMaxNotes(n); }
-uint8_t FmSynth::notesPlaying() { return dx_->getNumNotesPlaying(); }
+uint8_t FmSynth::notesPlaying() { return playing_; }
 
 // ---- Sound shaping
 
@@ -278,6 +279,16 @@ void FmSynth::setGlide(float secondsPerOctave) {
   dx_->setPortamentoMode(127, 0, static_cast<uint8_t>(i));
 }
 
+void FmSynth::setAlgorithm(int algorithm) {
+  algorithm_ = algorithm >= 1 && algorithm <= 32 ? algorithm : -1;
+  rebuildVoice();
+}
+
+void FmSynth::setFeedback(int amount) {
+  feedback_ = amount < 0 ? -1 : amount > 7 ? 7 : amount;
+  rebuildVoice();
+}
+
 void FmSynth::setMono(bool on) { dx_->setMonoMode(on); }
 
 void FmSynth::setTune(float semitones) {
@@ -289,7 +300,9 @@ void FmSynth::applySettings() {
   dirty_ = false;
   uint8_t* d = dx_->data;
   std::memcpy(d, patch_, 155);
-  const uint8_t carriers = kCarriers[d[kAlgorithm] & 31];
+  if (algorithm_ > 0) d[kAlgorithm] = static_cast<uint8_t>(algorithm_ - 1);
+  if (feedback_ >= 0) d[kFeedback] = static_cast<uint8_t>(feedback_);
+  const uint8_t carriers = dx_->controllers.core->get_carrier_operators(d[kAlgorithm] & 31);
 
   for (int op = 0; op < 6; ++op) {
     uint8_t* o = d + op * kOpSize;
@@ -337,7 +350,7 @@ void FmSynth::applySettings() {
       int sr = s == 0 ? 1 : (165 * s) >> 6;
       sr *= sr < 160 ? 11 : (11 + ((sr - 160) >> 4));
       float hz = sr * (25190424.0f / 4294967296.0f);
-      float err = std::fabs(std::log((hz + 1e-3f) / (lfoHz_ + 1e-3f)));
+      float err = static_cast<float>(ratioErr(hz, lfoHz_));
       if (err < bestErr) bestErr = err, best = s;
     }
     d[kLfoSpeed] = static_cast<uint8_t>(best);
@@ -356,4 +369,8 @@ void FmSynth::applySettings() {
 void FmSynth::render(int16_t* out, size_t n) {
   if (dirty_) applySettings();
   dx_->getSamples(static_cast<uint16_t>(n), out);
+  // Frees voices whose carriers have gone silent. Dexed does this only here;
+  // MicroDexed's sketch polled it from loop(). Without it every voice that
+  // ever played stays live and is rendered (silently) forever.
+  playing_ = dx_->getNumNotesPlaying();
 }

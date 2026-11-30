@@ -317,7 +317,10 @@ void Dx7Note::update(const uint8_t patch[156], int midinote, int velocity, int p
     int detune = patch[off + 20];
     int32_t freq = osc_freq(midinote, mode, coarse, fine, detune);
     basepitch_[op] = freq;
-    porta_curpitch_[op] = freq;
+    // mantra radio: a gliding note keeps gliding from where it is. Upstream
+    // snapped it to the target on every voice refresh.
+    if (porta < 0)
+      porta_curpitch_[op] = freq;
     ampmodsens_[op] = ampmodsenstab[patch[off + 14] & 3];
     opMode[op] = mode;
 

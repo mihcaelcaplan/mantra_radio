@@ -5,6 +5,6 @@
   "license": "GPL-3.0-or-later",
   "frameworks": "*",
   "platforms": "*",
-  "dependencies": { "midi": "*", "engine": "*" },
+  "dependencies": { "midi": "*", "engine": "*", "fx": "*" },
   "build": { "flags": ["-O3", "-fwrapv"] }
 }

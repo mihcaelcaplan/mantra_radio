@@ -76,7 +76,9 @@ uint8_t FmCore::get_carrier_operators(uint8_t algorithm)
 
   for (uint8_t i = 0; i < 6; i++)
   {
-    if ((alg.ops[i]&OUT_BUS_ADD) == OUT_BUS_ADD)
+    // mantra radio: was (ops & OUT_BUS_ADD) == OUT_BUS_ADD, which also matched
+    // modulators that add into a bus. Carriers add to the output: as n_out().
+    if ((alg.ops[i] & 7) == OUT_BUS_ADD)
       op_out |= 1 << i;
   }
 

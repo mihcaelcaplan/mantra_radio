@@ -10,8 +10,13 @@
 //   0  silence          +  volume up       -  volume down     ?  stats
 //
 // USB MIDI (USB type Serial + MIDI + Audio) plays the synth.
+//
+// Build with -D MANTRA_METER (`pio run -e teensy41_meter`) to print, once a
+// second, the cycles each render() takes (min/avg/max, and % of the block's
+// time) and the free heap.
 #include <Arduino.h>
 #include <Audio.h>
+#include <malloc.h>
 
 #include "engine.h"
 #include "midi_event.h"
@@ -31,12 +36,33 @@ class AudioEngineNode : public AudioStream {
       if (r) release(r);
       return;
     }
+#ifdef MANTRA_METER
+    const uint32_t t0 = ARM_DWT_CYCCNT;
     engine_.render(l->data, r->data);
+    const uint32_t cycles = ARM_DWT_CYCCNT - t0;
+    if (cycles < meter.min) meter.min = cycles;
+    if (cycles > meter.max) meter.max = cycles;
+    meter.sum += cycles;
+    meter.count++;
+#else
+    engine_.render(l->data, r->data);
+#endif
     transmit(l, 0);
     transmit(r, 1);
     release(l);
     release(r);
   }
+
+#ifdef MANTRA_METER
+  // Cycles per render(), since the last reset. Read and reset with audio
+  // interrupts off.
+  struct Meter {
+    uint32_t min = UINT32_MAX;
+    uint32_t max = 0;
+    uint64_t sum = 0;
+    uint32_t count = 0;
+  } meter;
+#endif
 
  private:
   Engine& engine_;
@@ -74,16 +100,45 @@ static void setVolume(float v) {
   Serial.printf("volume: %.2f\n", volume);
 }
 
+// Free heap (RAM2): the untouched space above the heap top, plus freed
+// blocks malloc can reuse. The effects allocate about 383 KB at startup.
+extern "C" char* __brkval;
+extern unsigned long _heap_end;
+static size_t freeHeap() {
+  return static_cast<size_t>(reinterpret_cast<char*>(&_heap_end) - __brkval) + mallinfo().fordblks;
+}
+
+#ifdef MANTRA_METER
+static void printMeter() {
+  AudioNoInterrupts();
+  AudioEngineNode::Meter m = engineNode.meter;
+  engineNode.meter = AudioEngineNode::Meter{};
+  AudioInterrupts();
+  if (m.count == 0) {
+    Serial.println("meter: no blocks rendered");
+    return;
+  }
+  const float usPerCycle = 1e6f / F_CPU_ACTUAL;
+  const float budgetUs = AUDIO_BLOCK_SAMPLES * 1e6f / AUDIO_SAMPLE_RATE_EXACT;
+  const float avgUs = static_cast<float>(m.sum) / m.count * usPerCycle;
+  const float maxUs = m.max * usPerCycle;
+  Serial.printf("meter: render min %.1f avg %.1f max %.1f us = avg %.1f%% max %.1f%% of %.0f us  (%lu blocks)  heap free %u\n",
+                m.min * usPerCycle, avgUs, maxUs, 100.0f * avgUs / budgetUs, 100.0f * maxUs / budgetUs,
+                budgetUs, (unsigned long)m.count, (unsigned)freeHeap());
+}
+#endif
+
 static void printStats() {
   AudioNoInterrupts();
   Engine::Stats st = engine.stats();
   size_t fill = engine.fifo().size();
   bool buffering = engine.buffering();
   AudioInterrupts();
-  Serial.printf("source %s  fifo %u%s  underruns %lu  dropped %lu  repeated %lu  cpu %.2f%%  mem %u\n",
+  Serial.printf("source %s  fifo %u%s  underruns %lu  dropped %lu  repeated %lu  cpu %.2f%%  mem %u  heap free %u%s\n",
                 sourceName(engine.source()), (unsigned)fill, buffering ? " (buffering)" : "",
                 (unsigned long)st.underruns, (unsigned long)st.dropped, (unsigned long)st.repeated,
-                AudioProcessorUsageMax(), AudioMemoryUsageMax());
+                AudioProcessorUsageMax(), AudioMemoryUsageMax(), (unsigned)freeHeap(),
+                synth.effectsOk() ? "" : "  EFFECTS OFF: out of memory");
 }
 
 void setup() {
@@ -96,9 +151,33 @@ void setup() {
   engine.setSynth(&synth);
   setSource(Engine::Source::Synth);
   Serial.println("mantra radio audio engine");
+#ifdef MANTRA_METER
+  ARM_DEMCR |= ARM_DEMCR_TRCENA;  // cycle counter (startup enables it; be sure)
+  ARM_DWT_CTRL |= ARM_DWT_CTRL_CYCCNTENA;
+#endif
+}
+
+// The effects allocate their buffers when `synth` is constructed, before
+// setup() and before USB serial is up. If that failed they stay off (the
+// synth still plays): say so as soon as someone is listening, and in `?`.
+static void reportEffects() {
+  static bool reported = false;
+  if (reported || !Serial) return;
+  reported = true;
+  if (!synth.effectsOk())
+    Serial.printf("ERROR: effects off, their buffers didn't fit in the heap (%u B free)\n", (unsigned)freeHeap());
 }
 
 void loop() {
+  reportEffects();
+#ifdef MANTRA_METER
+  static elapsedMillis sinceMeter;
+  if (sinceMeter >= 1000) {
+    sinceMeter = 0;
+    printMeter();
+  }
+#endif
+
   while (Serial.available()) {
     switch (Serial.read()) {
       case 't': setSource(Engine::Source::Tone); break;

@@ -234,8 +234,8 @@ void testModulation() {
   CHECK(s.setTremolo(5.0f, 1.0f));
   auto t = run(s, 1.0f);
   float tmin = *std::min_element(t.begin() + 20, t.end()), tmax = *std::max_element(t.begin(), t.end());
-  std::fprintf(stderr, "tremolo: swing %.1f dB\n", db(tmax, tmin));
-  CHECK(db(tmax, tmin) > 6.0f);
+  std::fprintf(stderr, "tremolo: peak %.0f, trough %.0f\n", tmax, tmin);
+  CHECK(tmax > 2.0f * tmin);  // over 6 dB (the trough reaches 0 at depth 1)
   CHECK(s.setTremolo(5.0f, 0.0f));
 
   CHECK(s.setVibrato(5.0f, 1.0f));
@@ -313,6 +313,177 @@ void testBrightness() {
   std::fprintf(stderr, "brightness: zero crossings %zu at 0.5, %zu at 0\n", ca, cb);
   CHECK(cb < ca);
 }
+void testAlgorithmAndFeedback() {
+  // OP1 and OP2 both at full level, same frequency. Algorithm 32: both are
+  // carriers (two sines, in phase). Algorithm 1: OP2 modulates OP1.
+  static SynthSource s;
+  uint8_t v[155];
+  sineVoice(v);
+  v[4 * 21 + 16] = 99;  // OP2 level
+  s.synth().loadVoice(v);
+  auto note = [&](std::vector<int16_t>& x) {
+    x.clear();
+    s.post(midi::Event::noteOn(0, 57, 127));
+    run(s, 0.2f, &x);
+    s.post(midi::Event::noteOff(0, 57));
+    run(s, 0.5f);
+  };
+  std::vector<int16_t> a32, a1, fb7, fbVoice;
+  note(a32);
+  CHECK(s.setAlgorithm(1));
+  note(a1);
+  size_t c32 = periods(a32).size(), c1 = periods(a1).size();
+  std::fprintf(stderr, "algorithm: zero crossings %zu (32), %zu (1)\n", c32, c1);
+  CHECK(c1 > c32 * 2);  // FM: many more partials
+
+  // The ADSR follows the algorithm's carriers: in algorithm 1 that is OP1
+  // (and OP3, silent here), not OP2.
+  CHECK(s.setAdsr(0.2f, 0.1f, 1.0f, 0.1f));
+  std::vector<int16_t> slow;
+  note(slow);
+  int early = 0;
+  for (size_t i = 0; i < 441; ++i) early = std::max(early, std::abs(static_cast<int>(slow[i])));
+  std::fprintf(stderr, "algorithm 1 + adsr: first 10 ms peak %d\n", early);
+  CHECK(early < 500);  // still in its 0.2 s attack
+  CHECK(s.clearAdsr());
+
+  // Algorithm 7: OP4 modulates OP3 but adds into the modulation bus, which
+  // upstream's carrier test mistook for a carrier and gave the ADSR. The
+  // modulator must keep its own (instant) envelope, so the timbre during a
+  // slow attack already matches the sustained one.
+  sineVoice(v);
+  v[5 * 21 + 16] = 0;                       // OP1 off
+  v[3 * 21 + 16] = 99, v[2 * 21 + 16] = 99;  // OP3 carrier, OP4 modulator
+  v[134] = 6;                                // algorithm 7
+  s.synth().loadVoice(v);
+  CHECK(s.setAlgorithm(-1));
+  CHECK(s.setAdsr(0.4f, 0.1f, 1.0f, 0.1f));
+  s.post(midi::Event::noteOn(0, 57, 127));
+  std::vector<int16_t> rising, held;
+  run(s, 0.1f);
+  run(s, 0.1f, &rising);
+  run(s, 0.6f);
+  run(s, 0.1f, &held);
+  s.post(midi::Event::noteOff(0, 57));
+  run(s, 0.5f);
+  size_t cr = periods(rising).size(), ch = periods(held).size();
+  std::fprintf(stderr, "algorithm 7 + adsr: zero crossings %zu rising, %zu held\n", cr, ch);
+  CHECK(cr * 10 >= ch * 8);
+  CHECK(s.clearAdsr());
+
+  // Feedback on OP6 (algorithm 32 feeds back OP6); OP6 alone sounding.
+  sineVoice(v);
+  v[16] = 99, v[5 * 21 + 16] = 0;  // OP6 on, OP1 off
+  s.synth().loadVoice(v);
+  CHECK(s.setAlgorithm(-1));
+  note(fbVoice);
+  CHECK(s.setFeedback(7));
+  note(fb7);
+  CHECK(fb7 != fbVoice);
+  CHECK(s.setFeedback(-1));
+  std::vector<int16_t> back;
+  note(back);
+  CHECK(back == fbVoice);
+}
+
+void testVoiceStealing() {
+  // 16 voices held, a 17th steals the oldest (note 40). Releasing the rest
+  // must leave nothing playing. Upstream stole the wrong voice and left
+  // note 40 held with no key down.
+  static SynthSource s;
+  for (uint8_t n = 40; n < 56; ++n) s.post(midi::Event::noteOn(0, n, 100));
+  run(s, 0.05f);
+  s.post(midi::Event::noteOn(0, 70, 100));
+  run(s, 0.05f);
+  for (uint8_t n = 41; n < 56; ++n) s.post(midi::Event::noteOff(0, n));
+  s.post(midi::Event::noteOff(0, 70));
+  run(s, 3.0f);
+  std::fprintf(stderr, "stealing: %u notes left after release\n", s.synth().notesPlaying());
+  CHECK(s.synth().notesPlaying() == 0);
+}
+
+void testGlideSurvivesSettings() {
+  // A setting change mid-glide used to snap the note to its target.
+  static SynthSource s;
+  uint8_t v[155];
+  sineVoice(v);
+  s.synth().loadVoice(v);
+  CHECK(s.setMono(true));
+  CHECK(s.setGlide(1.0f));
+  s.post(midi::Event::noteOn(0, 60, 127));
+  run(s, 0.3f);
+  s.post(midi::Event::noteOn(0, 72, 127));
+  run(s, 0.1f);
+  CHECK(s.setBrightness(0.6f));  // refreshes the voice
+  std::vector<int16_t> x;
+  run(s, 0.1f, &x);
+  float hz = meanHz(x);
+  std::fprintf(stderr, "glide after a refresh: %.0f Hz\n", hz);
+  CHECK(hz > 280.0f && hz < 450.0f);
+  s.post(midi::Event::noteOff(0, 72));
+  s.post(midi::Event::noteOff(0, 60));
+}
+
+void testEffectsInSource() {
+  static SynthSource s;
+  int16_t l[SynthSource::kBlock], r[SynthSource::kBlock];
+  s.post(midi::Event::noteOn(0, 60, 100));
+  bool same = true;
+  for (int b = 0; b < 20; ++b) {
+    s.render(l, r);
+    same = same && std::memcmp(l, r, sizeof(l)) == 0;
+  }
+  CHECK(same);  // effects off: mono copied to both sides
+  CHECK(s.setReverb(0.6f, 0.4f));
+  CHECK(s.setChorus(0.8f, 0.5f));
+  CHECK(s.setDelay(0.2f, 0.4f, 0.3f));
+  same = true;
+  for (int b = 0; b < 100; ++b) {
+    s.render(l, r);
+    same = same && std::memcmp(l, r, sizeof(l)) == 0;
+  }
+  CHECK(!same);
+  // CC 91 = 0 etc. turn them off again; after the tails, back to mono.
+  s.post(midi::Event::cc(0, 91, 0));
+  s.post(midi::Event::cc(0, 93, 0));
+  s.post(midi::Event::cc(0, 94, 0));
+  for (int b = 0; b < 3; ++b) s.render(l, r);
+  CHECK(std::memcmp(l, r, sizeof(l)) == 0);
+  s.post(midi::Event::noteOff(0, 60));
+}
+
+void testDelaySync() {
+  // A dotted eighth left and a quarter right at 100 BPM: 0.45 s and 0.6 s.
+  // An impulse-like note: the sine voice with a 5 ms envelope.
+  static SynthSource s;
+  uint8_t v[155];
+  sineVoice(v);
+  s.synth().loadVoice(v);
+  CHECK(s.setAdsr(0.0f, 0.005f, 0.0f, 0.005f));
+  CHECK(s.setTempo(100.0f));
+  CHECK(s.setDelaySync(3.0f, 4.0f, 0.0f, 1.0f));
+  std::vector<int16_t> ls, rs;
+  int16_t l[SynthSource::kBlock], r[SynthSource::kBlock];
+  s.render(l, r);  // let the level ramp in
+  s.post(midi::Event::noteOn(0, 69, 127));
+  for (int b = 0; b < 300; ++b) {
+    s.render(l, r);
+    ls.insert(ls.end(), l, l + SynthSource::kBlock);
+    rs.insert(rs.end(), r, r + SynthSource::kBlock);
+  }
+  // Echo onset: first sample above half the direct note's peak, after it.
+  auto onset = [](const std::vector<int16_t>& x) {
+    int pk = 0;
+    for (size_t i = 0; i < 2000; ++i) pk = std::max(pk, std::abs(static_cast<int>(x[i])));
+    for (size_t i = 4000; i < x.size(); ++i)
+      if (std::abs(static_cast<int>(x[i])) > pk / 2) return i / 44100.0f;
+    return -1.0f;
+  };
+  float tl = onset(ls), tr = onset(rs);
+  std::fprintf(stderr, "delay sync @100 BPM: echoes at %.3f s (3/16), %.3f s (4/16)\n", tl, tr);
+  CHECK(std::fabs(tl - 0.45f) < 0.01f);
+  CHECK(std::fabs(tr - 0.60f) < 0.01f);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -322,6 +493,11 @@ int main(int argc, char** argv) {
   testAdsr();
   testModulation();
   testBrightness();
+  testAlgorithmAndFeedback();
+  testVoiceStealing();
+  testGlideSurvivesSettings();
+  testEffectsInSource();
+  testDelaySync();
   if (failures) return 1;
   std::fprintf(stderr, "synth_test: all passed\n");
   return 0;

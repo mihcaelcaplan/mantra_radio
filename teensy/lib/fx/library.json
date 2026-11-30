@@ -1,0 +1,8 @@
+{
+  "name": "fx",
+  "version": "0.1.0",
+  "description": "mantra radio audio effects: chorus, delay, reverb. Plain C++, stereo float blocks.",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": { "flags": ["-O3"] }
+}

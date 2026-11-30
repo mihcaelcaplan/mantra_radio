@@ -66,6 +66,7 @@ Dexed::Dexed(int rate)
     voices[i].sustained = false;
     voices[i].live = false;
     voices[i].key_pressed_timer = 0;
+    voices[i].porta = -1;  // mantra radio: was never set (read by refresh)
   }
 
   max_notes = MAX_NOTES;
@@ -225,6 +226,7 @@ void Dexed::keydown(int16_t pitch, uint8_t velo) {
         voices[i].sustained = sustain;
         voices[i].live = true;
         voices[i].dx7_note->init(data, pitch, velo, pitch, porta, &controllers);
+        voices[i].porta = porta;  // mantra radio: refresh passes this to update()
         voices[i].key_pressed_timer = ++keyCounter;
         return;
       }
@@ -265,9 +267,12 @@ void Dexed::keydown(int16_t pitch, uint8_t velo) {
       voices[note].keydown = true;
       int srcnote = (previousKeyDown >= 0) ? previousKeyDown : pitch;
       voices[note].dx7_note->init(data, pitch, velo, srcnote, porta, &controllers);
+      voices[note].porta = porta;  // mantra radio: refresh passes this to update()
       if ( data[136] )
         voices[note].dx7_note->oscSync();
-      voices[i].key_pressed_timer = ++keyCounter;
+      // mantra radio: was voices[i] (the loop counter, not the slot used), so
+      // voice stealing compared the wrong timestamps.
+      voices[note].key_pressed_timer = ++keyCounter;
       keydown_counter++;
       break;
     }

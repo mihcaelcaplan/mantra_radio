@@ -3,7 +3,7 @@
 The MicroDexed DX7 FM engine as plain C++, driven by `midi::Event`s.
 
 - `src/fm_synth.*`: `FmSynth`, a small API over MicroDexed's `Dexed` class (notes, CCs, pitch bend, voice loading, volume).
-- `src/synth_source.*`: `SynthSource`, the engine's `Source::Synth` (`BlockRenderer`). It owns the synth and two lock-free queues, for MIDI events and sound settings. The main loop calls `post()` and the setters below; the audio interrupt drains both queues, then renders one block.
+- `src/synth_source.*`: `SynthSource`, the engine's `Source::Synth` (`BlockRenderer`). It owns the synth, the effects (`lib/fx`: chorus, delay, reverb, run in stereo after the synth) and two lock-free queues, for MIDI events and settings. The main loop calls `post()` and the setters below; the audio interrupt drains both queues, then renders one block.
 - `src/dexed/`: the FM core from [MicroDexed](https://codeberg.org/dcoredump/MicroDexed) at commit `c30955409ad9`, which is based on [Dexed](https://github.com/asb2m10/dexed) and Google's music-synthesizer-for-android.
 
 ## Sound settings
@@ -20,8 +20,20 @@ One call each, from the main loop (`SynthSource`) or the audio context (`FmSynth
 | `setGlide(secondsPerOctave)` | Portamento. 0 = off. |
 | `setMono(on)` | One voice, legato. |
 | `setTune(semitones)` | Pitch offset, fractions allowed. |
+| `setAlgorithm(1..32)` | DX7 operator routing. -1 = the voice's own. |
+| `setFeedback(0..7)` | Operator feedback. -1 = the voice's own. |
 
-Times are approximate: they're mapped to the DX7's 100 rate steps, about 20% apart. Decay and release count down to -60 dB. MIDI CCs: 73 attack, 75 decay, 72 release, 74 cutoff, 71 resonance.
+Effects (`SynthSource` only), in this order after the synth. Each is off at level 0 and costs nothing when off.
+
+| Call | Does |
+|------|------|
+| `setChorus(rateHz, depth)` | Two modulated delays, one per side: widens the mono synth into stereo. |
+| `setDelay(seconds, feedback, level)` | Echo, up to 1.5 s. Time changes glide (the pitch bends, like Ableton's Repitch). |
+| `setDelaySync(left16ths, right16ths, feedback, level)` | Ableton Simple Delay layout: a time per side in 16th notes at the tempo. `setDelaySync(3, 4, …)` = dotted eighth left, quarter right. |
+| `setTempo(bpm)` | Tempo for `setDelaySync`; synced times follow it. |
+| `setReverb(size, level)` | Freeverb-style room; size 0..1 sets the decay (about 0.5 s to 2 s and beyond). |
+
+Times are approximate: they're mapped to the DX7's 100 rate steps, about 20% apart. Decay and release count down to -60 dB. MIDI CCs: 73 attack, 75 decay, 72 release, 74 cutoff, 71 resonance, 91 reverb level, 93 chorus depth, 94 delay level.
 
 ## Licence
 
@@ -43,4 +55,8 @@ Every change is marked `mantra radio:` in the source.
 - Built with `-fwrapv`: the phase accumulators rely on signed wraparound.
 - `controllers.h`: range/assign clamps used `r < 0 && r > 99`, which is always false, so out-of-range values passed through. Now `r > 99`.
 - `Env::update` (voice edits on playing notes) re-aims the stage each note is in. Upstream sent every held note to stage 3, which cut attacks short, and left releasing notes on their old rate.
+- `Dexed::keydown`: the voice-stealing timestamp was written to `voices[i]` (the loop counter) instead of the slot used, so stealing took the wrong voice and could leave a note stuck.
+- `ProcessorVoice::porta` was never set but is passed to `Dx7Note::update` on every voice refresh. Now set on keydown (-1 initially). `Dx7Note::update` no longer snaps a gliding note to its target.
+- `FmCore::get_carrier_operators` counted modulators that add into a bus as carriers (`ops & OUT_BUS_ADD`); now `(ops & 7) == OUT_BUS_ADD`, as `n_out()` does. It decides when a voice is silent and can be freed.
+- `Dexed::getNumNotesPlaying` is also where silent voices are freed. MicroDexed polled it from `loop()`; `FmSynth::render` now calls it every block, or voices are never freed.
 - `Dexed::getSamples`: the `float sumbuf[n_samples]` VLA on the ISR stack is now a fixed `AUDIO_BLOCK_SAMPLES` array; larger requests are clamped.

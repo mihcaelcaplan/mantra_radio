@@ -1,6 +1,6 @@
 # Host build of the Teensy audio engine. See docs/host-simulation.md.
 #   make          build build/teensy_sim
-#   make test     build and run the engine and synth tests
+#   make test     build and run the engine, effects and synth tests
 #   make run      play a 440 Hz tone through ffplay
 
 CXX      ?= c++
@@ -11,10 +11,11 @@ ENGINE_SRC := $(ENGINE)/engine.cpp
 ENGINE_HDR := $(wildcard $(ENGINE)/*.h)
 SYNTH    := ../lib/synth/src
 MIDI     := ../lib/midi/src
-SYNTH_SRC := $(wildcard $(SYNTH)/*.cpp $(SYNTH)/dexed/*.cpp)
-SYNTH_HDR := $(wildcard $(SYNTH)/*.h $(SYNTH)/dexed/*.h $(MIDI)/*.h)
+FX       := ../lib/fx/src
+SYNTH_SRC := $(wildcard $(SYNTH)/*.cpp $(SYNTH)/dexed/*.cpp $(FX)/*.cpp)
+SYNTH_HDR := $(wildcard $(SYNTH)/*.h $(SYNTH)/dexed/*.h $(MIDI)/*.h $(FX)/*.h)
 # The MicroDexed core relies on wrapping signed overflow.
-SYNTH_FLAGS := -I$(SYNTH) -I$(MIDI) -fwrapv
+SYNTH_FLAGS := -I$(SYNTH) -I$(MIDI) -I$(FX) -fwrapv
 
 # Some macOS Command Line Tools installs leave libc++ off clang's default
 # include path. Add it from the SDK only when <cstddef> can't be found.
@@ -35,8 +36,12 @@ build/engine_test: engine_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) | build
 build/synth_test: synth_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) -fsanitize=address,undefined -o $@ synth_test.cpp $(ENGINE_SRC) $(SYNTH_SRC)
 
-test: build/engine_test build/synth_test
+build/fx_test: fx_test.cpp $(wildcard $(FX)/*) | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(FX) -fsanitize=address,undefined -o $@ fx_test.cpp $(FX)/effects.cpp
+
+test: build/engine_test build/synth_test build/fx_test
 	./build/engine_test
+	./build/fx_test
 	./build/synth_test
 
 run: build/teensy_sim

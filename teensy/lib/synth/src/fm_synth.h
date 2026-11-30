@@ -33,7 +33,7 @@ class FmSynth {
 
   void setVolume(float v);          // 0..1.27, MicroDexed's "sound intensity"
   void setPolyphony(uint8_t n);
-  uint8_t notesPlaying();
+  uint8_t notesPlaying();  // as of the last render()
 
   // ---- Sound shaping. Each setting sits on top of the loaded voice and
   // survives loadVoice(). Changes reach notes that are already playing.
@@ -65,6 +65,11 @@ class FmSynth {
   // Portamento: seconds to glide one octave. 0 = off.
   void setGlide(float secondsPerOctave);
 
+  // DX7 algorithm 1..32 (the operator routing), and operator feedback 0..7.
+  // Anything out of range (e.g. -1) goes back to the voice's own.
+  void setAlgorithm(int algorithm);
+  void setFeedback(int amount);
+
   // Mono: one voice, legato. Off = polyphonic.
   void setMono(bool on);
 
@@ -85,6 +90,7 @@ class FmSynth {
   Dexed* dx_;
   uint8_t patch_[156];  // the voice as loaded, before the settings below
   bool dirty_ = false;
+  uint8_t playing_ = 0;
 
   bool adsrOn_ = false;
   Adsr adsr_{0.005f, 0.3f, 0.8f, 0.3f};  // also the start point for CC control
@@ -93,4 +99,6 @@ class FmSynth {
   float vibrato_ = -1.0f;
   float tremolo_ = -1.0f;
   float cutoffHz_ = 20000.0f;
+  int algorithm_ = -1;  // 1..32, or -1: the voice's own
+  int feedback_ = -1;   // 0..7, or -1: the voice's own
 };
