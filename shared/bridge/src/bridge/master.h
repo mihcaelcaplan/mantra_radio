@@ -87,10 +87,13 @@ class Master {
   // The transport lost its connection (host sockets): forget the peer.
   void linkLost();
 
-  // Queues a setting; safe from ONE other task (single producer). False if
-  // the hand-off queue is full or the setting is invalid.
+  // Queues a setting. Single producer: call from ONE task only (today the
+  // ESP32's httpd task; a second caller, e.g. a serial console, needs its
+  // own queue or a lock). False if the hand-off queue is full or invalid.
   bool set(const Setting& s);
-  // Settings sent and acked so far, and how many are still waiting.
+  // Settings in batches the peer acked (a setting it then answered Busy for
+  // is counted and re-sent, so it can count twice), and settings not yet
+  // put in a batch. Read from another task they are approximate (display).
   uint32_t settingsAcked() const { return settingsAcked_; }
   size_t settingsPending() const;
 
@@ -124,7 +127,7 @@ class Master {
   enum EngineSlot { kSlotSource, kSlotGain, kSlotTone, kEngineSlots };
   struct Slot {
     bool set = false;      // a value has been given (re-sent after handshakes)
-    bool pending = false;  // not yet in an acked batch
+    bool pending = false;  // not yet put in a batch (cleared when sent, not when acked)
     msg::Param p;
   };
   Slot synth_[kSynthSlots], fx_[kFxSlots], engine_[kEngineSlots];

@@ -11,6 +11,7 @@
 #include "bridge/master.h"
 #include "bridge/settings_text.h"
 #include "esp_http_server.h"
+#include "esp_system.h"
 #include "esp_log.h"
 #include "esp_spi_master.h"
 #include "esp_timer.h"
@@ -87,10 +88,11 @@ int16_t gPcm[2 * 512];  // one hand-off chunk from the A2DP ring
       nextReport += 1.0;
       const bridge::Master::Stats& s = master.stats();
       const bridge::msg::EngineStats* p = master.peerStats();
-      ESP_LOGI(TAG, "%s  xfer/s %u  timeouts %u  hold %u (dropped %llu)  teensy fifo %u underruns %u",
+      ESP_LOGI(TAG, "%s  xfer/s %u  timeouts %u  hold %u (dropped %llu)  teensy fifo %u underruns %u  heap %u (min %u)",
                master.versionMismatch() ? "VERSION MISMATCH" : master.linked() ? "linked" : "no peer",
                unsigned(s.transfers - lastTransfers), unsigned(s.timeouts), unsigned(master.held()),
-               (unsigned long long)s.holdDrops, p ? unsigned(p->fifoFill) : 0u, p ? unsigned(p->underruns) : 0u);
+               (unsigned long long)s.holdDrops, p ? unsigned(p->fifoFill) : 0u, p ? unsigned(p->underruns) : 0u,
+               unsigned(esp_get_free_heap_size()), unsigned(esp_get_minimum_free_heap_size()));
 #ifndef BRIDGE_TONE
       const a2dp::Status a = a2dp::status();
       ESP_LOGI(TAG, "a2dp: %s%s  %u Hz  rejected %u B  ring overflow %u B", a.connected ? "connected" : "idle",
@@ -224,31 +226,36 @@ esp_err_t handleSet(httpd_req_t* req) {
 }
 
 esp_err_t handleStatus(httpd_req_t* req) {
-  char msg[400];
-  int len = 0;
+  // Reads Master from the httpd task while the bridge task updates it: fine
+  // for a display page (values may be a moment stale), nothing is written.
+  char msg[512];
+  size_t len = 0;
+  auto add = [&](const char* fmt, auto... args) {  // guarded: never runs past msg
+    if (len >= sizeof(msg)) return;
+    const int n = std::snprintf(msg + len, sizeof(msg) - len, fmt, args...);
+    if (n > 0) len = len + size_t(n) < sizeof(msg) ? len + size_t(n) : sizeof(msg) - 1;
+  };
   bridge::Master* m = gMaster.load();
   if (m) {
     const bridge::Master::Stats& s = m->stats();
     const bridge::msg::EngineStats* p = m->peerStats();
-    len += std::snprintf(msg + len, sizeof(msg) - len,
-                         "link: %s\ntransfers %u  timeouts %u  bad replies %u\nhold %u frames  dropped %llu\n"
-                         "settings acked %u  pending %u\n",
-                         m->versionMismatch() ? "VERSION MISMATCH" : m->linked() ? "up" : "down",
-                         unsigned(s.transfers), unsigned(s.timeouts), unsigned(s.badReplies), unsigned(m->held()),
-                         (unsigned long long)s.holdDrops, unsigned(m->settingsAcked()),
-                         unsigned(m->settingsPending()));
+    add("link: %s\ntransfers %u  timeouts %u  bad replies %u\nhold %u frames  dropped %llu\n"
+        "settings acked %u  pending %u\n",
+        m->versionMismatch() ? "VERSION MISMATCH" : m->linked() ? "up" : "down", unsigned(s.transfers),
+        unsigned(s.timeouts), unsigned(s.badReplies), unsigned(m->held()), (unsigned long long)s.holdDrops,
+        unsigned(m->settingsAcked()), unsigned(m->settingsPending()));
     if (p)
-      len += std::snprintf(msg + len, sizeof(msg) - len, "teensy fifo %u  underruns %u  drift -%u/+%u  cpu %.1f%%\n",
-                           unsigned(p->fifoFill), unsigned(p->underruns), unsigned(p->dropped),
-                           unsigned(p->repeated), p->cpuX100 / 100.0);
+      add("teensy fifo %u  underruns %u  drift -%u/+%u  cpu %.1f%%\n", unsigned(p->fifoFill),
+          unsigned(p->underruns), unsigned(p->dropped), unsigned(p->repeated), p->cpuX100 / 100.0);
   } else {
-    len += std::snprintf(msg + len, sizeof(msg) - len, "bridge not running (link test build?)\n");
+    add("bridge not running (link test build?)\n");
   }
 #if !defined(BRIDGE_TONE) && !defined(BRIDGE_LINK_TEST)
   const a2dp::Status a = a2dp::status();
-  std::snprintf(msg + len, sizeof(msg) - len, "bluetooth: %s%s  %u Hz\n", a.connected ? "connected" : "idle",
-                a.streaming ? ", streaming" : "", unsigned(a.sampleRate));
+  add("bluetooth: %s%s  %u Hz\n", a.connected ? "connected" : "idle", a.streaming ? ", streaming" : "",
+      unsigned(a.sampleRate));
 #endif
+  add("heap free %u  min %u\n", unsigned(esp_get_free_heap_size()), unsigned(esp_get_minimum_free_heap_size()));
   return sendText(req, "200 OK", msg);
 }
 
