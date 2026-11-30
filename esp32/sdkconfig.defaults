@@ -1,0 +1,6 @@
+# The bridge task sleeps in 1 ms steps between transfers (2.9 ms cadence
+# while streaming), so the FreeRTOS tick must be 1 kHz, not the default 100 Hz.
+CONFIG_FREERTOS_HZ=1000
+
+# esp32dev boards carry 4 MB of flash; the IDF default assumes 2 MB.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

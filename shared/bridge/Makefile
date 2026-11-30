@@ -30,9 +30,13 @@ build/bridge_test: test/bridge_test.cpp $(SRC) $(HDR) | build
 build/socket_test: test/socket_test.cpp $(SRC) $(HDR) $(HOST_SRC) $(HOST_HDR) | build
 	$(CXX) $(CPPFLAGS) -Ihost $(CXXFLAGS) $(SAN) -pthread -o $@ test/socket_test.cpp $(SRC) $(HOST_SRC)
 
-test: build/bridge_test build/socket_test
+build/master_test: test/master_test.cpp $(SRC) $(HDR) | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SAN) -o $@ test/master_test.cpp $(SRC)
+
+test: build/bridge_test build/socket_test build/master_test
 	./build/bridge_test
 	./build/socket_test
+	./build/master_test
 
 build:
 	mkdir -p build

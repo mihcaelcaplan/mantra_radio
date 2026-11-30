@@ -10,6 +10,8 @@
 
 #define AP_SSID "mantra radio"
 
+void bridge_start(void);  // bridge_task.cpp: SPI link to the Teensy
+
 static const char *TAG = "mantra";
 
 static esp_err_t root_get(httpd_req_t *req) {
@@ -67,4 +69,5 @@ void app_main(void) {
 
     start_ap();
     start_http();
+    bridge_start();
 }

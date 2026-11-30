@@ -1,0 +1,198 @@
+#include "bridge/master.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "bridge/packer.h"
+
+namespace bridge {
+
+static_assert(kMaxAudioFrames == 249, "audio_ buffer sized for 249 frames");
+
+Master::Master(MasterTransport& t, const Config& c) : t_(t), cfg_(c) {}
+
+void Master::log(const char* fmt, ...) {
+  if (!cfg_.log) return;
+  char line[160];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  cfg_.log(line, cfg_.logCtx);
+}
+
+void Master::pushAudio(const int16_t* in, size_t frames) {
+  if (!cfg_.hold || cfg_.holdFrames == 0) return;
+  const size_t cap = cfg_.holdFrames;
+  for (size_t k = 0; k < frames; ++k) {
+    if (holdSize_ == cap) {  // A2DP can't be paused: lose the oldest
+      holdHead_ = (holdHead_ + 1) % cap;
+      --holdSize_;
+      ++stats_.holdDrops;
+    }
+    const size_t i = (holdHead_ + holdSize_) % cap;
+    cfg_.hold[2 * i] = in[2 * k];
+    cfg_.hold[2 * i + 1] = in[2 * k + 1];
+    ++holdSize_;
+  }
+}
+
+size_t Master::holdPeek(int16_t* out, size_t n) const {
+  n = n < holdSize_ ? n : holdSize_;
+  for (size_t k = 0; k < n; ++k) {
+    const size_t i = (holdHead_ + k) % cfg_.holdFrames;
+    out[2 * k] = cfg_.hold[2 * i];
+    out[2 * k + 1] = cfg_.hold[2 * i + 1];
+  }
+  return n;
+}
+
+void Master::holdPop(size_t n) {
+  holdHead_ = (holdHead_ + n) % cfg_.holdFrames;
+  holdSize_ -= n;
+}
+
+void Master::linkLost() {
+  peerHello_ = false;
+  creditEst_ = 0;
+}
+
+Master::Result Master::poll(double now) {
+  constexpr size_t kBlock = 128;
+
+  // 1. Is a transfer due?
+  const bool canSendAudio = peerHello_ && holdSize_ > 0 &&
+                            creditEst_ >= static_cast<int64_t>(holdSize_ < kBlock ? holdSize_ : kBlock);
+  const bool backToBack = canSendAudio && holdSize_ > kBlock;
+  const double since = lastXfer_ < 0 ? 1e9 : now - lastXfer_;
+  const bool dueBlock = canSendAudio && since >= kBlockSec;
+  const bool idle = since >= kIdleSec;
+  if (!(backToBack || dueBlock || idle)) return Result::Idle;
+
+  // No good frame for 500 ms: the peer is gone or reset. Hand-shake again.
+  if (peerHello_ && now - lastGood_ > kSilenceSec) {
+    log("no good frame for 500 ms, re-handshaking");
+    peerHello_ = false;
+    creditEst_ = 0;
+    ++stats_.rehandshakes;
+  }
+
+  // 2. A new batch once the last one is acked.
+  if (peerHello_ && !versionMismatch_ && batchBytes_ == 0 && streamStartPending_) {
+    MessageWriter bw(batch_);
+    const uint8_t op = msg::kStreamStart;
+    bw.add(msg::kStreamControl, &op, 1);
+    batchBytes_ = bw.size();
+    batchSeq_ = nextRseq(batchSeq_);
+    streamStartPending_ = false;
+  }
+
+  // 3. Pack: the batch first, extras, then hello or link.error 1, then audio.
+  FramePacker pk(payload_);
+  if (batchBytes_) pk.addBatch(batch_, batchBytes_);
+  if (cfg_.hook) cfg_.hook(pk.writer(), now, cfg_.hookCtx);
+  if (versionMismatch_) {
+    uint8_t* b = pk.writer().reserve(msg::kError, msg::kErrorSize);
+    if (b) msg::encodeError(msg::kErrVersion, kVersion, 0, b);
+  } else if (!peerHello_) {
+    lastHelloXfer_ = stats_.transfers;
+    msg::Hello h;
+    std::strncpy(h.build, cfg_.build ? cfg_.build : "", sizeof(h.build) - 1);
+    uint8_t* b = pk.writer().reserve(msg::kHello, msg::kHelloSize);
+    if (b) msg::encode(h, b);
+  }
+  size_t sentNow = 0;
+  if (peerHello_ && !versionMismatch_ && creditEst_ > 0) {
+    size_t want = holdSize_;
+    if (want > static_cast<size_t>(creditEst_)) want = static_cast<size_t>(creditEst_);
+    const size_t n = holdPeek(audio_, want < kMaxAudioFrames ? want : kMaxAudioFrames);
+    sentNow = pk.addAudio(audio_, n);
+  }
+  Header h;
+  h.seq = seq_++;
+  h.rseq = batchSeq_;
+  if (batchBytes_) h.flags |= kFlagReliable;
+  h.len = static_cast<uint16_t>(pk.size());
+  encodeTransfer(h, payload_, tx_);
+
+  // 4. Transfer.
+  if (!t_.transfer(tx_, rx_, cfg_.timeoutMs)) {
+    ++stats_.timeouts;
+    return Result::Failed;
+  }
+  lastXfer_ = now;
+  ++stats_.transfers;
+  if (sentNow) {
+    holdPop(sentNow);
+    stats_.sentFrames += sentNow;
+  }
+  handleReply(now, sentNow);
+  return Result::Transferred;
+}
+
+void Master::handleReply(double now, size_t sentNow) {
+  // The reply's credit predates this transfer's audio: subtract what we sent.
+  Header rh;
+  const uint8_t* rp;
+  if (decode(rx_, sizeof(rx_), rh, rp) != DecodeError::None) {
+    ++stats_.badReplies;
+    creditEst_ -= static_cast<int64_t>(sentNow);
+    return;
+  }
+  if (rh.version != kVersion) {
+    if (!versionMismatch_)
+      log("version mismatch: peer major %u, ours %u; link stopped", unsigned(rh.version), unsigned(kVersion));
+    versionMismatch_ = true;
+    peerHello_ = false;
+    return;
+  }
+  lastGood_ = now;
+  if (batchBytes_ && rh.rack == batchSeq_) {  // acked: the next batch may go
+    batchBytes_ = 0;
+    ++stats_.batchesAcked;
+  }
+  // A backstop re-send repeats the last reply (same seq): stale credit.
+  const bool stale = static_cast<int32_t>(rh.seq) == lastReplySeq_;
+  lastReplySeq_ = rh.seq;
+  if (stale) {
+    ++stats_.staleReplies;
+    creditEst_ -= static_cast<int64_t>(sentNow);
+  } else {
+    creditEst_ = static_cast<int64_t>(rh.credit) - static_cast<int64_t>(sentNow);
+  }
+
+  MessageReader rd(rp, rh.len);
+  Message m;
+  while (rd.next(m)) {
+    if (m.type == msg::kHello && msg::decode(m, peer_)) {
+      // Replies lag by one, so hellos keep coming for a transfer or two
+      // after ours stop. One later than that means the peer restarted.
+      if (peerHello_ && stats_.transfers - lastHelloXfer_ > 2) {
+        log("peer reset (link.hello after handshake), re-handshaking");
+        ++stats_.peerResets;
+        peerHello_ = false;
+        creditEst_ = 0;
+        continue;
+      }
+      if (!peerHello_) {
+        log("handshake ok, peer \"%s\" v%u.%u", peer_.build, unsigned(rh.version), unsigned(peer_.versionMinor));
+        batchBytes_ = 0;  // a completed handshake restarts the batch count
+        batchSeq_ = 0;
+        streamStartPending_ = true;  // so the peer plays the stream
+      }
+      peerHello_ = true;
+    } else if (m.type == msg::kError && m.n >= msg::kErrorSize && m.body[0] == msg::kErrVersion) {
+      if (!versionMismatch_)
+        log("peer reports version mismatch (its major %u); link stopped", unsigned(m.body[1]));
+      versionMismatch_ = true;
+      peerHello_ = false;
+    } else if (m.type == msg::kEngineStats && msg::decode(m, peerStats_)) {
+      haveStats_ = true;
+    } else if (m.type == msg::kLog) {
+      log("peer: %.*s", int(m.n), reinterpret_cast<const char*>(m.body));
+    }
+  }
+}
+
+}  // namespace bridge
