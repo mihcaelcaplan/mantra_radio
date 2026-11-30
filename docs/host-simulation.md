@@ -44,7 +44,7 @@ On the board, the Teensy sends audio to the SGTL5000 codec over I2S, and sets vo
 
 - Keep hardware calls behind thin interfaces. Keep logic free of `#ifdef`s.
 - The bridge code never includes `SPI.h` or anything Arduino-specific.
-- Ignore the clock drift between the ESP32's Bluetooth audio and the Teensy's I2S output in the simulator, as buffering always solves it.
+- Clock drift is a minor concern. The SPI link is much faster than audio rate, so the Teensy can pull blocks whenever its I2S output needs them. That leaves only the small mismatch between the phone's Bluetooth clock and the Teensy's I2S clock: tens of ppm, a couple of samples per second. A buffer of a few hundred ms plus an occasional dropped or repeated sample covers it. No resampler needed. The simulator can add a fixed ppm offset to check this.
 
 ## Still needs real hardware
 
