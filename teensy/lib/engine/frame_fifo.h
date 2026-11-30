@@ -45,6 +45,21 @@ class FrameFifo {
     return n;
   }
 
+  // Producer side: where the next pushed frame will go. Pass it to skipTo()
+  // to discard everything pushed before this call, and nothing after.
+  uint32_t mark() const { return head_.load(std::memory_order_relaxed); }
+
+  // Consumer side. Discards frames up to a producer mark(). Frames pushed
+  // after the mark stay. Returns how many were discarded.
+  size_t skipTo(uint32_t mark) {
+    uint32_t t = tail_.load(std::memory_order_relaxed);
+    uint32_t h = head_.load(std::memory_order_acquire);
+    size_t n = static_cast<uint32_t>(mark - t);
+    if (n > h - t) return 0;  // already consumed past the mark
+    tail_.store(t + static_cast<uint32_t>(n), std::memory_order_release);
+    return n;
+  }
+
   // Consumer side. Discards up to n frames.
   size_t skip(size_t n) {
     uint32_t t = tail_.load(std::memory_order_relaxed);

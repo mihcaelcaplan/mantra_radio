@@ -4,7 +4,7 @@
 #include <cstring>
 
 #include "bridge/packer.h"
-#include "bridge_protocol.h"
+#include "bridge/protocol.h"
 
 using namespace bridge;
 
@@ -142,8 +142,18 @@ void BridgeSlave::dispatch(const Header& h, const uint8_t* payload) {
 
   MessageReader rd(payload, h.len);
   Message m;
+  // A host sim's virtual clock first: the frame "arrives" at that time, so
+  // audio is rendered up to it before this frame's audio goes in.
   while (rd.next(m)) {
-    if (msg::isReliable(m.type) && !applyReliable) continue;
+    uint64_t t;
+    if (m.type == msg::kSimClock && msg::decodeClock(m, t)) platform_.simClock(t);
+  }
+  rd = MessageReader(payload, h.len);
+  while (rd.next(m)) {
+    // link.error 1 (version mismatch) is the one unreliable link.error: it
+    // travels outside batches, so it isn't skipped with the R messages.
+    const bool versionError = m.type == msg::kError && m.n >= 1 && m.body[0] == msg::kErrVersion;
+    if (msg::isReliable(m.type) && !applyReliable && !versionError) continue;
     apply(m);
   }
   if (rd.malformed()) stats_.badFrames++;
@@ -177,6 +187,9 @@ void BridgeSlave::apply(const Message& m) {
       return;
     }
     case msg::kStatusRequest: statsDue_ = true; return;
+    case msg::kError:
+      if (m.n >= 1 && m.body[0] == msg::kErrVersion) stats_.versionErrors++;  // the master saw ours differ
+      return;
     case msg::kStreamControl: applyStreamControl(m); return;
     case msg::kMidiEvent: applyMidi(m); return;
     case msg::kEngineSource:

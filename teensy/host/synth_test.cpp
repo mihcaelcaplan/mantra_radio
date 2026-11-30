@@ -484,6 +484,26 @@ void testDelaySync() {
   CHECK(std::fabs(tl - 0.45f) < 0.01f);
   CHECK(std::fabs(tr - 0.60f) < 0.01f);
 }
+void testNoStaleTailsAfterIdle() {
+  // Reverb and delay ringing, then another source plays (idle) and the
+  // synth comes back with no notes: silence, not the old tail.
+  static SynthSource s;
+  CHECK(s.setReverb(0.9f, 0.8f));
+  CHECK(s.setDelay(0.4f, 0.8f, 0.8f));
+  s.post(midi::Event::noteOn(0, 60, 127));
+  run(s, 0.3f);
+  s.post(midi::Event::noteOff(0, 60));
+  // Let the voice itself finish; the long delay and reverb are still ringing.
+  std::vector<float> tail;
+  for (int i = 0; i < 2000 && (tail.empty() || s.synth().notesPlaying() > 0); ++i) tail = run(s, kBlockSec);
+  CHECK(s.synth().notesPlaying() == 0);
+  CHECK(tail.back() > 50.0f);  // the effects are audibly ringing now
+  for (int i = 0; i < 100; ++i) s.idle();  // another source plays
+  auto back = run(s, 1.0f);
+  float pk = *std::max_element(back.begin(), back.end());
+  std::fprintf(stderr, "switch-back after idle: peak %.0f\n", pk);
+  CHECK(pk < 50.0f);  // no stale tail
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -498,6 +518,7 @@ int main(int argc, char** argv) {
   testGlideSurvivesSettings();
   testEffectsInSource();
   testDelaySync();
+  testNoStaleTailsAfterIdle();
   if (failures) return 1;
   std::fprintf(stderr, "synth_test: all passed\n");
   return 0;

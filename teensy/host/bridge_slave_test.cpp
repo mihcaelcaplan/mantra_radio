@@ -8,7 +8,7 @@
 
 #include "bridge/loopback.h"
 #include "bridge/packer.h"
-#include "bridge_protocol.h"
+#include "bridge/protocol.h"
 #include "bridge_slave.h"
 
 using namespace bridge;
@@ -30,6 +30,13 @@ struct TestPlatform : BridgePlatform {
   void unlockAudio() override { --depth; }
   uint32_t millis() override { return now; }
   float cpuPercent() override { return 12.5f; }
+  uint64_t clock = 0;
+  size_t fifoAtClock = 0;
+  Engine* engine = nullptr;
+  void simClock(uint64_t t) override {
+    clock = t;
+    fifoAtClock = engine ? engine->fifo().size() : 0;
+  }
 };
 
 // What the master saw in one reply.
@@ -58,7 +65,10 @@ struct Rig {
   TestPlatform platform;
   BridgeSlave slave{link.slave(), engine, synth, platform, "test"};
   uint16_t seq = 0, rseq = 0, rack = 0;
-  Rig() { engine.setSynth(&synth); }
+  Rig() {
+    engine.setSynth(&synth);
+    platform.engine = &engine;
+  }
 
   // One transfer: the master sends `payload` (len bytes), the slave services
   // it. Returns the reply the master got (armed before this transfer).
@@ -284,6 +294,19 @@ void testSettingsAndErrors() {
   const Message* e = r.find(msg::kError);
   CHECK(e && e->body[0] == msg::kErrBusy && e->body[1] == msg::kFxParam);
   CHECK(rig.slave.stats().busy == 1);
+
+  // Many bad messages in one batch: our error batch is capped, so the
+  // telemetry still fits in the reply.
+  rig.platform.now += 1000;  // stats due
+  Payload many;
+  for (int i = 0; i < 40; ++i) many.param(msg::kSynthParam, 200);
+  rig.batch(many.data(), many.size());
+  r = rig.empty();
+  int n = 0;
+  for (auto& m : r.msgs) n += m.type == msg::kError;
+  CHECK(n == static_cast<int>(BridgeSlave::kMaxErrorBatch / 8));
+  CHECK(r.has(msg::kEngineStats) && r.has(msg::kSynthStatus));
+  CHECK(rig.slave.stats().errorsDropped == 40 - BridgeSlave::kMaxErrorBatch / 8);
 }
 
 void testMidi() {
@@ -334,6 +357,22 @@ void testStreamControl() {
   rig.render(1);
   CHECK(rig.engine.fifo().size() == 0);
   CHECK(rig.engine.buffering());
+
+  // The packing rule puts a track skip in one frame: [batch: flush][audio:
+  // new track]. The new track's audio must survive the flush.
+  rig.engine.fifo().push(f, 300);
+  {
+    uint8_t p[kMaxPayload];
+    FramePacker pack(p);
+    CHECK(pack.addBatch(flush.data(), flush.size()));
+    int16_t audio[2 * 100];
+    for (int i = 0; i < 200; ++i) audio[i] = 7;
+    CHECK(pack.addAudio(audio, 100) == 100);
+    rig.rseq = nextRseq(rig.rseq);
+    rig.transfer(p, pack.size(), true);
+  }
+  rig.render(1);
+  CHECK(rig.engine.fifo().size() == 100);
   rig.batch(stop.data(), stop.size());
   CHECK(rig.engine.source() == Engine::Source::Synth);  // restored
 
@@ -410,6 +449,32 @@ void testBadFramesAndVersion() {
   const Message* e = r.find(msg::kError);
   CHECK(e && e->body[0] == msg::kErrVersion && e->body[1] == kVersion);
   CHECK(!(r.h.flags & kFlagReliable));  // code 1 is unreliable
+
+  // The master's own link.error 1 travels outside batches: counted, not skipped.
+  const uint32_t before = rig.slave.stats().versionErrors;
+  uint8_t eb[4];
+  msg::encodeError(msg::kErrVersion, 2, 0, eb);
+  uint8_t p[kMaxPayload];
+  MessageWriter w(p);
+  w.add(msg::kError, eb, 4);
+  rig.transfer(p, w.size(), false);
+  CHECK(rig.slave.stats().versionErrors == before + 1);
+}
+
+void testSimClock() {
+  // Host sims: sim.clock reaches the platform before the frame's audio.
+  static Rig rig;
+  rig.slave.begin();
+  rig.handshake();
+  uint8_t p[kMaxPayload];
+  FramePacker pack(p);
+  msg::encodeClock(123456, pack.writer().reserve(msg::kSimClock, msg::kSimClockSize));
+  int16_t audio[2 * 50] = {};
+  CHECK(pack.addAudio(audio, 50) == 50);
+  rig.transfer(p, pack.size());
+  CHECK(rig.platform.clock == 123456);
+  CHECK(rig.platform.fifoAtClock == 0);  // called before the audio went in
+  CHECK(rig.engine.fifo().size() == 50);
 }
 
 void testVoice() {
@@ -441,6 +506,7 @@ int main() {
   testTelemetry();
   testBadFramesAndVersion();
   testVoice();
+  testSimClock();
   if (failures) return 1;
   std::fprintf(stderr, "bridge_slave_test: all passed\n");
   return 0;

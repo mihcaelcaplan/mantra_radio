@@ -90,6 +90,7 @@ void SynthSource::syncDelay() {
 }
 
 void SynthSource::idle() {
+  idled_ = true;
   applyVoice();
   Setting s;
   while (settings_.pop(s)) apply(s);
@@ -99,6 +100,13 @@ void SynthSource::idle() {
 }
 
 void SynthSource::render(int16_t* left, int16_t* right) {
+  if (idled_) {
+    // Back from another source: no stale effect tails.
+    chorus_.reset();
+    delay_.reset();
+    reverb_.reset();
+    idled_ = false;
+  }
   applyVoice();  // before settings and notes, which then apply to it
   Setting s;
   while (settings_.pop(s)) apply(s);

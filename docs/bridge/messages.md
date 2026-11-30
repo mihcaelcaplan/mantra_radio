@@ -11,7 +11,7 @@ Direction: M = ESP32 → Teensy, S = Teensy → ESP32. Class R = reliable (part 
 | Type | Name | Dir | Class | Body | Maps to |
 |---|---|---|---|---|---|
 | `0x01` | `link.hello` | M, S | U | `u16 version_minor, u16 max_payload, u32 caps, char build[16]` (24 B) | Handshake, see [Errors](errors.md). `caps` bit 0 stream, bit 1 synth, bit 2 fx. |
-| `0x02` | `link.error` | M, S | R (code 1: U) | `u8 code, u8 detail, u16 rseq` (4 B) | See error codes below. Code 1 (version mismatch) is sent outside batches, before or instead of a handshake. |
+| `0x02` | `link.error` | M, S | R (code 1: U) | `u8 code, u8 detail, u16 rseq` (4 B) | See error codes below. Code 1 (version mismatch) is sent outside batches, before or instead of a handshake, and receivers must accept `link.error` 1 outside batches even though `link.error` is otherwise R (in code, `msg::isReliable()` returns true for the type, so the receiver checks the code). |
 | `0x03` | `link.log` | S | U | UTF-8 text, max 200 bytes | Teensy diagnostics, for the ESP32's web UI. |
 | `0x10` | `audio.frames` | M | U | `u16 count, u16 reserved, s16 L/R × count` | `engine.fifo().push(frames, count)`. 44.1 kHz stereo. Max **249** frames (4 + 4 + 996 = 1004 bytes). Never retransmitted. |
 | `0x11` | `stream.control` | M | R | `u8 op` (0 start, 1 stop, 2 flush) | Start: the dispatcher saves the current source, then `setSource(Stream)`. Stop: it restores the saved source; `Engine` keeps no previous source itself. Flush empties the fifo, for track skip or pause: `Engine::flush()`, done by the audio context at its next block (see [Open questions](open-questions.md#closed) for a known issue). |

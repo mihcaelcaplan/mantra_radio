@@ -105,6 +105,9 @@ class SynthSource : public BlockRenderer {
   // While another source plays: settings and a posted voice still apply, so
   // the queues never back up. Note-ons are dropped (nobody would hear them);
   // note-offs and controllers apply, so nothing is left hanging for later.
+  // The effects don't run while idle. Their delay and reverb lines are
+  // cleared when the synth is selected again, so an old tail never plays
+  // out on switch-back (the same rule as an effect turned back on).
   void idle() override;
 
   // Direct access, audio context only (e.g. loading voices at startup).
@@ -125,6 +128,7 @@ class SynthSource : public BlockRenderer {
   fx::Chorus chorus_;
   fx::Delay delay_;
   fx::Reverb reverb_;
+  bool idled_ = false;  // idle() ran since the last render()
   uint8_t voice_[155];
   bool voicePacked_ = false;
   std::atomic<bool> voicePending_{false};  // main loop fills, audio clears

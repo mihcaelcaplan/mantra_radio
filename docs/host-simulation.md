@@ -60,6 +60,7 @@ teensy/host/build/teensy_sim --in song.wav --ppm 200 \
 | `--in FILE`   | Stream source: WAV or raw PCM (s16le, stereo, 44.1 kHz) stands in for the bridge |
 | `--bridge PATH` | Be the Teensy end of the bridge on a Unix socket, running the real dispatcher (`teensy/lib/bridge_slave`). The ESP32 sim then drives source, audio and MIDI. Not with `--in` or `--fast`. |
 | `--source NAME` | Starting source with `--bridge`: `synth` (default), `stream`, `tone` or `silence`. The ESP32 can change it. |
+| `--virtual` | With `--bridge`: run on the master's `sim.clock` (`esp32_sim --virtual`) instead of the wall clock, and exit when it disconnects. The result then doesn't depend on machine load. |
 | `--ppm N`     | Run the producer clock N ppm fast (or slow, if negative)        |
 | `--tone HZ`   | Tone frequency when there's no `--in` (default 440)             |
 | `--volume V`  | Stub codec volume, 0..1 (default 0.5)                           |
@@ -81,7 +82,7 @@ esp32/host/build/esp32_sim --sock /tmp/mr.sock --burst 60 --seconds 10
 
 - `--source stream` stands in for `stream.control start` until `esp32_sim` sends it.
 - `esp32_sim` prints per-second telemetry from the Teensy's `engine.stats` (fifo fill, underruns, drift corrections). `teensy_sim` prints the dispatcher's counters at exit: transfers, bad and lost frames, handshakes, batches, audio pushed, Busy.
-- Both run in real time. For a result that doesn't depend on machine load, use `make -C esp32/host check`, which runs `esp32_sim` against `dummy_peer` on virtual time.
+- Both run in real time by default. For a result that doesn't depend on machine load, add `--virtual` to both (`teensy_sim --bridge PATH --virtual`, `esp32_sim --virtual`), or use `make -C esp32/host check`.
 
 ## Rules
 

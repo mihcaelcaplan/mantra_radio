@@ -30,7 +30,7 @@ reverb.process(left, right, 128);      // floats -1..1, in place, audio context
 
 ### Behaviour
 
-Each works in place on float blocks: `process(float* l, float* r, size_t n)`. Each is off at level 0 and costs nothing then. Levels ramp over a block, and buffers are cleared when an effect turns back on. `process()` never allocates.
+Each works in place on float blocks: `process(float* l, float* r, size_t n)`. Each is off at level 0 and costs nothing then. Levels ramp over a block, and buffers are cleared when an effect turns back on. `reset()` clears them on demand: `SynthSource` calls it when the synth is selected again after another source, so a tail frozen while the synth was idle never plays out. `process()` never allocates.
 
 ### Memory and headroom
 

@@ -43,4 +43,4 @@ A2DP delivers audio in bursts. An SBC packet is about 20 ms (880 frames), and ga
 
 **Control traffic** rides in the same transfers as audio, with no separate channel. `synth.param` and `fx.param` are absolute values, so sending the latest value is always correct.
 
-Drift correction under bursty arrival is still open; see [Open questions](open-questions.md).
+Drift correction is built for bursty arrival: it follows a smoothed fill against a reference learned in the first 2 s of playback, so bursts up to 180 ms don't trigger corrections (see the [engine README](../../teensy/lib/engine/README.md#sources) and [Open questions](open-questions.md#closed)).

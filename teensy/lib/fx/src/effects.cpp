@@ -59,6 +59,12 @@ void Chorus::set(float rateHz, float depth) {
   if (depth_ > 0.0f) width_.set(depth_ * kChorusWidthMs * 0.001f * sr_);
 }
 
+void Chorus::reset() {
+  if (!ok()) return;
+  std::memset(buf_[0], 0, kLen * sizeof(float));
+  std::memset(buf_[1], 0, kLen * sizeof(float));
+}
+
 void Chorus::process(float* l, float* r, size_t n) {
   if (!active()) return;
   if (wet_.starting()) {

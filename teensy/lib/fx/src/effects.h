@@ -46,6 +46,7 @@ class Chorus {
   Chorus& operator=(const Chorus&) = delete;
 
   void set(float rateHz, float depth);
+  void reset();  // forget the lines' contents (audio context)
   float rate() const { return rateHz_; }
   float depth() const { return depth_; }
   bool ok() const { return buf_[0] && buf_[1]; }
@@ -78,6 +79,7 @@ class Delay {
 
   void set(float seconds, float feedback, float mix) { set(seconds, seconds, feedback, mix); }
   void set(float leftSeconds, float rightSeconds, float feedback, float mix);
+  void reset() { time_[0] = -1.0f; }  // lines cleared at the next process()
   float seconds(int side = 0) const { return seconds_[side]; }
   float maxSeconds() const { return (len_ - 2) / sr_; }
   float feedback() const { return feedback_; }
@@ -108,6 +110,9 @@ class Reverb {
   Reverb& operator=(const Reverb&) = delete;
 
   void set(float size, float mix);
+  void reset() {
+    if (ok()) clear();
+  }
   float size() const { return size_; }
   float mix() const { return mix_.target(); }
   bool ok() const { return mem_ != nullptr; }

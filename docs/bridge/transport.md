@@ -70,9 +70,15 @@ class SlaveTransport {
 
 | Implementation | Master | Slave |
 |---|---|---|
-| **SPI (hardware)** — Teensy side in `teensy/src/spi_slave.*` (not yet run on hardware) | ESP-IDF `spi_device_polling_transmit`, on a bus initialised with DMA (`SPI_DMA_CH_AUTO`); 1024-byte transfers need it. Waits on the READY GPIO, with a timeout. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
+| **SPI (hardware)** | `esp32/src/esp_spi_master.{h,cpp}`: VSPI (`SPI3_HOST`), `spi_bus_initialize(..., SPI_DMA_CH_AUTO)`, 10 MHz, mode 0, CS on GPIO 5 driven per transfer by the driver, `spi_device_polling_transmit` with DMA-capable copies of the 1024-byte buffers. READY on GPIO 4 (pull-down, rising-edge interrupt to a binary semaphore): before each transfer, clear old edges, go if READY is high, else wait for the edge up to the timeout (5 ms in the firmware). Builds; not yet run on hardware. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
 | **Loopback (host, tests)** | `LoopbackLink` owns both ends. `transfer()` swaps buffers in the calling thread: deterministic, no timing. It fails like a timeout if the slave hasn't armed. | Same object. Hooks can corrupt bytes or drop transfers. A dropped transfer reaches the slave as zeros, never as nothing, so `poll()` always has an RX. |
 | **Socket (host, two processes)** | Unix domain socket. Write 1024 bytes, read 1024 bytes back. | Answers each 1024-byte read with the armed reply. READY is a 1-byte token (`0x52`) sent by `arm()`. The same contract applies, including the backstop. The lockstep keeps the one-transfer lag of real SPI. Code: `shared/bridge/host/socket_transport.*` (`SocketMaster`, `SocketSlave`). |
+
+### The master above the transport
+
+The ESP32 side of the protocol is `bridge::Master` (`shared/bridge/src/bridge/master.{h,cpp}`): hold buffer (caller storage), packing, credit (stale replies ignored), handshake, version mismatch / `link.error` 1, the 500 ms re-handshake, peer reset, and one reliable batch (`stream.control start` after every handshake). It has no clock or I/O of its own: the caller passes `now` to `poll()` and supplies the `MasterTransport`. The firmware (`esp32/src/bridge_task.cpp`) and the host sim (`esp32/host/esp32_sim.cpp`) both run it; unit tests are in `shared/bridge/test/master_test.cpp`.
+
+On the ESP32, a FreeRTOS task on core 1 calls `Master::poll(esp_timer time)` and sleeps 1 ms when idle (`CONFIG_FREERTOS_HZ=1000` in `esp32/sdkconfig.defaults`). Until A2DP exists (phase 2), a 440 Hz tone stub feeds the hold buffer in real time.
 
 **Host pair today:** `esp32/host` runs `esp32_sim` (master: WAV or sine as A2DP, smooth or bursty, hold buffer, credit) against `dummy_peer` (slave: the real `Engine` on a simulated I2S clock) over `SocketMaster`/`SocketSlave`. `teensy_sim --bridge` will replace `dummy_peer` once it exists. See [Host simulation](../host-simulation.md).
 
@@ -96,3 +102,5 @@ class SlaveTransport {
 SPI mode: 0 (CPOL 0, CPHA 0) for now, set in `teensy/src/spi_slave.h` (`kCpol`/`kCpha`) and in the ESP32 master's `spi_device_interface_config_t.mode`. Both ends must always match.
 
 Bench question: an LPSPI slave with CPHA 0 must have its first MISO bit on the line before the first SCK edge, and some slaves only manage that cleanly at the start of a CS window, with 1024 bytes per CS. If the first byte of replies comes back shifted, or the CRC fails on every reply, try mode 1 on both sides. See [Open questions](open-questions.md).
+
+A related suspect if byte 0 is corrupt: in full duplex the ESP-IDF can't add CS-to-SCK setup time (`cs_ena_pretrans` works only in half duplex). The Teensy preloads its TX FIFO by DMA in `arm()`, so the first MISO bit should be ready when CS falls, but check it on the scope.

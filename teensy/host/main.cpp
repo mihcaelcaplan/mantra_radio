@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <csignal>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -101,12 +102,22 @@ class FileBridge {
 
 // The board's BridgePlatform, on host: the sim renders in this same thread,
 // so there is nothing to lock.
+// With --virtual, time is the master's sim.clock: simClock() renders the
+// engine up to it (through renderTo), and millis() follows rendered audio.
 class SimPlatform : public BridgePlatform {
  public:
+  bool virt = false;
+  std::function<void(uint64_t)> renderTo;  // render blocks up to a sample count
+  uint64_t samples = 0;                    // rendered so far (virtual time)
+
   uint32_t millis() override {
+    if (virt) return static_cast<uint32_t>(samples * 1000 / Engine::kSampleRate);
     return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - start_)
                                      .count());
+  }
+  void simClock(uint64_t t) override {
+    if (virt && renderTo) renderTo(t);
   }
 
  private:
@@ -119,6 +130,9 @@ void usage() {
                "  --in FILE      stream source: WAV or raw (s16le stereo 44.1 kHz)\n"
                "  --bridge PATH  be the Teensy end of the bridge on a Unix socket\n"
                "                 (for esp32_sim); the ESP32 drives source, audio, MIDI\n"
+               "  --virtual      with --bridge: run on the master's sim.clock (esp32_sim\n"
+               "                 --virtual) instead of the wall clock; exit when it\n"
+               "                 disconnects. Deterministic under load.\n"
                "  --source NAME  starting source with --bridge: synth (default), stream,\n"
                "                 tone or silence; the ESP32 can change it\n"
                "  --ppm N        producer clock offset in ppm (default 0)\n"
@@ -134,6 +148,7 @@ int main(int argc, char** argv) {
   const char* inPath = nullptr;
   const char* bridgePath = nullptr;
   std::string startSource = "synth";
+  bool virt = false;
   double ppm = 0;
   float toneHz = 440.0f;
   float volume = 0.5f;
@@ -152,6 +167,7 @@ int main(int argc, char** argv) {
     if (a == "--in") inPath = next();
     else if (a == "--bridge") bridgePath = next();
     else if (a == "--source") startSource = next();
+    else if (a == "--virtual") virt = true;
     else if (a == "--ppm") ppm = std::atof(next());
     else if (a == "--tone") toneHz = static_cast<float>(std::atof(next()));
     else if (a == "--volume") volume = static_cast<float>(std::atof(next()));
@@ -171,6 +187,10 @@ int main(int argc, char** argv) {
 
   if (inPath && bridgePath) {
     std::fprintf(stderr, "--in and --bridge both feed the stream; pick one\n");
+    return 2;
+  }
+  if (virt && !bridgePath) {
+    std::fprintf(stderr, "--virtual needs --bridge (time comes from the master)\n");
     return 2;
   }
   if (bridgePath && fast) {
@@ -232,7 +252,32 @@ int main(int argc, char** argv) {
   int16_t l[Engine::kBlock], r[Engine::kBlock];
   int16_t out[Engine::kBlock * 2];
 
-  for (uint64_t b = 0; b < maxBlocks; ++b) {
+  if (virt) {
+    // Virtual time: no wall clock. Blocks render when a frame's sim.clock
+    // says they're due (before its audio is applied); the loop just polls.
+    uint64_t blocks = 0;
+    bool outputOk = true;
+    platform.virt = true;
+    platform.renderTo = [&](uint64_t t) {
+      while ((blocks + 1) * Engine::kBlock <= t && blocks < maxBlocks) {
+        engine.render(l, r);
+        ++blocks;
+        platform.samples = blocks * Engine::kBlock;
+        for (size_t i = 0; i < Engine::kBlock; ++i) out[2 * i] = l[i], out[2 * i + 1] = r[i];
+        if (outputOk && std::fwrite(out, sizeof(out), 1, stdout) != 1) outputOk = false;
+      }
+    };
+    bool everConnected = false;
+    while (blocks < maxBlocks) {
+      if (socket.connected()) everConnected = true;
+      if (!slave.service()) {
+        if (everConnected && !socket.connected()) break;  // the master is done
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    }
+  }
+
+  for (uint64_t b = 0; !virt && b < maxBlocks; ++b) {
     double now = b * blockSec;  // simulated I2S clock
     bridge.pump(engine.fifo(), now, ppm);
 

@@ -82,6 +82,14 @@ void SpiSlaveTransport::restart() {
   rxDma_.enable();
   txDma_.enable();  // fills the TX FIFO now, before CS falls
 
+  // After a stray recovery, make sure the low pulse on READY is long enough
+  // for the master to see (it waits for low, then high).
+  if (forcedLow_) {
+    while (micros() - readyLowAtUs_ < kReadyLowUs) {}
+    forcedLow_ = false;
+  }
+  straySeen_ = false;
+
   __disable_irq();
   done_ = false;
   inTransfer_ = false;
@@ -98,7 +106,35 @@ void SpiSlaveTransport::arm(const uint8_t* tx) {
 }
 
 bool SpiSlaveTransport::poll(uint8_t* rx) {
+  // Stray transfer: the RX DMA moved, CS is idle, yet READY is still high,
+  // so the CS interrupt saw neither edge. Wait kStrayMs (a rising-edge
+  // interrupt that is merely late will have run by then), then treat it as
+  // done.
+  if (!done_ && readyHigh_ && armed_ && digitalReadFast(kCsPin) == HIGH &&
+      (rxDma_.complete() || rxDma_.TCD->CITER < kTransferSize)) {
+    const uint32_t now = millis();
+    if (!straySeen_) {
+      straySeen_ = true;
+      straySinceMs_ = now;
+    } else if (now - straySinceMs_ >= kStrayMs) {
+      __disable_irq();
+      if (readyHigh_ && !done_) {
+        digitalWriteFast(kReadyPin, LOW);
+        readyHigh_ = false;
+        done_ = true;
+        forcedLow_ = true;
+        readyLowAtUs_ = micros();
+        stats_.strays++;
+      }
+      __enable_irq();
+    }
+  }
+
   if (done_) {
+    // Let the last bytes leave the RX FIFO for the DMA before counting
+    // (RXCOUNT is FSR bits 20:16; RXWATER 0 drains it within microseconds).
+    for (int i = 0; i < 1000 && ((LPSPI3_FSR >> 16) & 0x1F) != 0 && !rxDma_.complete(); ++i) {
+    }
     txDma_.disable();
     rxDma_.disable();
     // Bytes that arrived: all of them if the major loop finished, else what

@@ -26,6 +26,10 @@ void Engine::setGain(float g) {
 }
 
 void Engine::render(int16_t* l, int16_t* r) {
+  if (flush_.exchange(false, std::memory_order_acq_rel)) {
+    fifo_.skipTo(flushMark_.load(std::memory_order_relaxed));
+    buffering_ = true;
+  }
   if (synth_ && source_ != Source::Synth) synth_->idle();
   switch (source_) {
     case Source::Tone:
@@ -63,10 +67,6 @@ void Engine::renderTone(int16_t* l, int16_t* r) {
 }
 
 void Engine::renderStream(int16_t* l, int16_t* r) {
-  if (flush_.exchange(false, std::memory_order_acq_rel)) {
-    fifo_.skip(fifo_.size());
-    buffering_ = true;
-  }
   size_t fill = fifo_.size();
 
   if (buffering_) {
@@ -76,6 +76,12 @@ void Engine::renderStream(int16_t* l, int16_t* r) {
       return;
     }
     buffering_ = false;
+    avgFill_ = static_cast<float>(fill);  // start the average where playing starts
+    learnSum_ = 0.0;
+    learned_ = 0;
+    sinceCorrect_ = 0;
+    curMin_ = lastMin_ = SIZE_MAX;
+    minBlocks_ = 0;
   }
 
   if (fill < kBlock) {
@@ -87,14 +93,37 @@ void Engine::renderStream(int16_t* l, int16_t* r) {
     return;
   }
 
-  // Drift correction: at most one frame per block, only outside the band.
+  // Drift correction (see the header): learn the reference, then hold the
+  // smoothed fill within +-kSlack of it, one frame per kCorrectEvery blocks.
+  avgFill_ += (static_cast<float>(fill) - avgFill_) * (1.0f / kSmoothBlocks);
+  if (fill < curMin_) curMin_ = fill;
+  if (++minBlocks_ == kMinWindow) {
+    lastMin_ = curMin_;
+    curMin_ = SIZE_MAX;
+    minBlocks_ = 0;
+  }
+  const size_t lowest = curMin_ < lastMin_ ? curMin_ : lastMin_;
   size_t want = kBlock;
-  if (fill > kTargetFill + kSlack) {
-    fifo_.skip(1);
-    stats_.dropped++;
-  } else if (fill < kTargetFill - kSlack) {
-    want = kBlock - 1;  // last frame gets repeated
-    stats_.repeated++;
+  if (learned_ < kLearnBlocks) {
+    learnSum_ += static_cast<double>(fill);
+    if (++learned_ == kLearnBlocks) {
+      ref_ = static_cast<float>(learnSum_ / kLearnBlocks);
+      avgFill_ = ref_;
+    }
+  } else if (++sinceCorrect_ >= kCorrectEvery) {
+    if (lowest < kLowWater) {
+      want = kBlock - 1;  // the guard: repeat, whatever the band says
+      stats_.repeated++;
+      sinceCorrect_ = 0;
+    } else if (avgFill_ > ref_ + static_cast<float>(kSlack)) {
+      fifo_.skip(1);
+      stats_.dropped++;
+      sinceCorrect_ = 0;
+    } else if (avgFill_ < ref_ - static_cast<float>(kSlack)) {
+      want = kBlock - 1;  // last frame gets repeated
+      stats_.repeated++;
+      sinceCorrect_ = 0;
+    }
   }
 
   Frame frames[kBlock];

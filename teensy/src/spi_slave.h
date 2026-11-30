@@ -21,6 +21,12 @@
 //     same reply and raises READY again.
 //  4. The reply in the TX buffer is fixed at arm(), before the master's
 //     frame is seen.
+// Plus one recovery the contract doesn't name: if the CS interrupt missed
+// both edges of a transfer, READY is still high, so neither rule 2 nor the
+// backstop would see it. poll() notices RX DMA progress with CS idle and
+// READY high for kStrayMs, and treats it as a completed transfer. READY is
+// then held low for at least kReadyLowUs before arm() raises it, so the
+// master sees the edge it waits for.
 // The ISR only moves READY and sets flags; everything else runs in poll()
 // and arm(), from loop().
 //
@@ -54,7 +60,10 @@ class SpiSlaveTransport : public bridge::SlaveTransport {
     uint32_t transfers = 0;  // completed (CS rose)
     uint32_t short_ = 0;     // fewer than kTransferSize bytes arrived
     uint32_t backstops = 0;  // READY re-raised by rule 3
+    uint32_t strays = 0;     // transfers the CS interrupt missed entirely
   };
+  static constexpr uint32_t kStrayMs = 2;
+  static constexpr uint32_t kReadyLowUs = 20;
 
   // Pins, LPSPI3 in slave mode, DMA channels. Call once from setup(),
   // before the first arm().
@@ -77,5 +86,9 @@ class SpiSlaveTransport : public bridge::SlaveTransport {
   volatile bool inTransfer_ = false;  // CS is low
   volatile bool done_ = false;        // CS rose: an RX for poll()
   volatile uint32_t readyLowAtMs_ = 0;
+  uint32_t readyLowAtUs_ = 0;  // when poll() lowered READY itself (stray recovery)
+  bool forcedLow_ = false;
+  uint32_t straySinceMs_ = 0;
+  bool straySeen_ = false;
   Stats stats_;
 };

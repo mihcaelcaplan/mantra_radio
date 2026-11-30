@@ -161,12 +161,12 @@ static void printStats() {
   const BridgeSlave::Stats& b = bridgeSlave.stats();
   const SpiSlaveTransport::Stats& t = spiLink.stats();
   Serial.printf("bridge %s  transfers %lu (short %lu)  bad %lu  lost %lu  batches %lu (dup %lu)  resets %lu  "
-                "audio %lu (fifo full %lu)  midi %lu  busy %lu  bad msgs %lu  backstops %lu\n",
+                "audio %lu (fifo full %lu)  midi %lu  busy %lu  bad msgs %lu  backstops %lu  strays %lu\n",
                 bridgeSlave.linked() ? "linked" : "waiting", (unsigned long)t.transfers, (unsigned long)t.short_,
                 (unsigned long)b.badFrames, (unsigned long)b.lostFrames, (unsigned long)b.batches,
                 (unsigned long)b.duplicates, (unsigned long)b.resets, (unsigned long)b.audioFrames,
                 (unsigned long)b.audioDropped, (unsigned long)b.midiEvents, (unsigned long)b.busy,
-                (unsigned long)b.badMessages, (unsigned long)t.backstops);
+                (unsigned long)b.badMessages, (unsigned long)t.backstops, (unsigned long)t.strays);
 }
 
 void setup() {

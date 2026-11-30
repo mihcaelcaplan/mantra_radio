@@ -33,11 +33,19 @@ class BridgePlatform {
   virtual void unlockAudio() {}
   virtual uint32_t millis() = 0;
   virtual float cpuPercent() { return 0.0f; }  // AudioProcessorUsageMax()
+  // Host sims on virtual time only: the master's clock (msg::kSimClock, in
+  // samples), called before the frame's other messages are applied. Never
+  // sent on the real link; nothing to do on the board.
+  virtual void simClock(uint64_t samples) { (void)samples; }
 };
 
 class BridgeSlave {
  public:
   static constexpr uint32_t kStatsPeriodMs = 100;
+  // Our link.error batch is capped (32 errors) so link.hello and telemetry
+  // always fit beside it in a reply. Errors past the cap are counted in
+  // Stats::errorsDropped.
+  static constexpr size_t kMaxErrorBatch = 256;
 
   // Counters for the serial `?` and tests. All wrap.
   struct Stats {
@@ -91,10 +99,10 @@ class BridgeSlave {
 
   // Our reliable batch (link.error only): in flight until the master's rack
   // matches, while new errors collect in pending_.
-  uint8_t batch_[bridge::kMaxPayload];
+  uint8_t batch_[kMaxErrorBatch];
   size_t batchLen_ = 0;
-  uint8_t pending_[bridge::kMaxPayload];
-  bridge::MessageWriter pendingW_{pending_};
+  uint8_t pending_[kMaxErrorBatch];
+  bridge::MessageWriter pendingW_{pending_, kMaxErrorBatch};
   uint16_t txRseq_ = 0;  // our last batch number; 0 = none yet
 
   uint16_t rxAccepted_ = 0;  // the master's last batch we applied (our rack)
