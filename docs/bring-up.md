@@ -61,11 +61,9 @@ Teensy not connected.
 
 ## Step 3: link test
 
-> **In progress:** the Teensy side has landed (uncommitted). The ESP32 side's commands and pass line below are mantra-radio-19's plan; exact strings will be confirmed when it lands.
-
 The link test is a separate ESP32 firmware that runs no audio. It sweeps the SPI clock 1 → 5 → 10 → 20 MHz, 3 s per step, then repeats, and prints one line per step.
 
-- [ ] **Flash the link test:** the Teensy gets `pio run -e teensy41_linktest -t upload`. Then, from `esp32/`, run `pio run -e esp32dev_linktest -t upload` and `pio device monitor -e esp32dev_linktest`. Keep a monitor open on each board.
+- [ ] **Flash the link test:** the Teensy gets `pio run -e teensy41_linktest -t upload` (the normal build answers the test too, but prints its counters only on `?`). Then, from `esp32/`, run `pio run -e esp32dev_linktest -t upload` and `pio device monitor -e esp32dev_linktest`. Keep a monitor open on each board. The ESP32 boot log says `link test build: no audio, sweeping the SPI clock (mode 0)`.
 - [ ] **Scope check:** READY falls when CS falls and rises again before the next transfer. CS stays low for the whole 1024-byte transfer (about 0.82 ms at 10 MHz).
 - [ ] **Mode 0 sweep:** read one line per clock, for example:
 
@@ -73,7 +71,7 @@ The link test is a separate ESP32 firmware that runs no audio. It sweeps the SPI
   linktest 10 MHz mode 0: PASS  sent 3600 | teensy ok 3599 crc 0 pattern 0 missed 0 dup 0 | esp32 ok 3599 crc 0 pattern 0 missed 0 dup 0
   ```
 
-  PASS means `crc`, `pattern` and `missed` are 0 on both sides, and both `ok` counts are at least 95% of `sent` (the reply lag and the step edges cost a frame or two). `dup` is reported but not judged: a backstop re-send repeats a counter. `teensy no report` means nothing came back: check wiring and READY. Record PASS or FAIL for each clock. The Teensy prints its side once a second:
+  PASS means `crc`, `pattern` and `missed` are 0 on both sides, and both `ok` counts are at least 95% of `sent` (the reply lag and the step edges cost a frame or two). `dup` is reported but not judged: a backstop re-send repeats a counter. `teensy no report` means nothing came back: check wiring and READY. A trailing `(READY timeouts)` means the Teensy didn't re-arm in time at that clock. A CRC error also counts as one `missed` frame (the next good counter jumps). Record PASS or FAIL for each clock. The Teensy prints its side once a second:
 
   ```
   linktest running: ok N  crc N  pattern N  missed N  dup N  last N  |  spi mode 0  transfers N (short N)  backstops N  strays N
