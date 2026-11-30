@@ -14,3 +14,7 @@ cd teensy   # or esp32
 pio run -t upload
 pio device monitor
 ```
+
+## Docs
+
+- [Host simulation](docs/host-simulation.md): running both boards and the SPI bridge as normal programs on a laptop.
