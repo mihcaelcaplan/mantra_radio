@@ -1,0 +1,7 @@
+{
+  "name": "midi",
+  "version": "0.1.0",
+  "description": "mantra radio MIDI messaging: events, byte parser, SPSC event queue. Plain C++.",
+  "frameworks": "*",
+  "platforms": "*"
+}
