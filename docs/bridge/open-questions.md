@@ -7,6 +7,7 @@ Decisions the bridge spec hasn't settled yet, and deliberate differences from ea
   - 20–80 ms bursts, once `stream.control start` is sent: 0 corrections;
   - earlier runs, without `stream.control start`: about −275 to −374 frames, depending on where the burst phase fell against the start of buffering;
   - bursts of 100 ms or more overflowed the old 16 KB hold buffer; it's now 32 KB (see [Flow control](flow-control.md)).
+  - with the 32 KB hold: bursts up to 150 ms are clean; 180 ms gives 353 spurious drift drops with no hold drops; 200 ms and more overflows the hold. So between 150 and 200 ms, drift correction is now the limit, not the hold buffer.
 
   The fix, a smoothed fill level for drift correction, is planned. Reproduce with `make -C esp32/host run BURST=60`.
 - **`fx.order`:** the changelog drafts an ordered effect list with bypass flags. There's no API for it yet, so this spec leaves it out; the order is fixed at chorus, delay, reverb. Reserved type: `0x51`.
