@@ -7,12 +7,13 @@
 //    oldest dropped when full (flow-control.md)
 //  - poll(now) decides whether a transfer is due, packs the frame (batch
 //    first, then audio within the peer's credit), runs it and reads the reply
-//  - link.hello handshake; major version mismatch stops the link and sends
-//    link.error 1; 500 ms without a good frame or a link.hello after the
+//  - link.hello handshake; a major version mismatch stops audio and sends
+//    link.error 1 (with hello, so a re-flashed peer recovers without a
+//    reboot); 500 ms without a good frame or a link.hello after the
 //    handshake means hand-shake again (errors.md)
 //  - one reliable batch in flight: stream.control start after every
 //    handshake, resent with the same rseq until acked (reliability.md)
-//  - credit from a stale (backstop) reply is ignored
+//  - a stale (backstop) reply counts as a sign of life and nothing else
 #pragma once
 
 #include <cstddef>

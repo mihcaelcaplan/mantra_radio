@@ -237,6 +237,42 @@ void testPeerReset() {
   CHECK(rig.master->stats().batchesAcked == 2);
 }
 
+// A backstop re-send of the reply that carried the peer's hello must not
+// look like a peer reset (3e review): stale replies are skipped whole.
+void testStaleHelloIsNotReset() {
+  Rig rig;
+  // Step one transfer at a time until the master has just linked; the
+  // slave's current reply is then the one answering our last hello.
+  for (int i = 0; i < 50 && !rig.master->linked(); ++i) {
+    while (rig.master->poll(rig.t) == Master::Result::Idle) rig.t += 100e-6;
+    rig.t += 0.00082;
+    rig.slave.service();
+  }
+  CHECK(rig.master->linked());
+  rig.slave.repeatReply = true;  // from now on, re-send that hello reply
+  rig.run(0.05);
+  CHECK(rig.master->stats().staleReplies > 3);
+  CHECK(rig.master->stats().peerResets == 0);
+  CHECK(rig.slave.streamStarts == 1);
+  CHECK(rig.master->linked());
+}
+
+// A version mismatch doesn't latch: once the peer is re-flashed to our
+// major version, the handshake completes without restarting the master.
+void testVersionRecovery() {
+  Rig rig;
+  rig.slave.version = 2;
+  rig.run(0.2);
+  CHECK(rig.master->versionMismatch());
+  CHECK(rig.slave.errorsVersion > 0);
+  rig.slave.version = kVersion;  // re-flashed
+  rig.run(0.2);
+  CHECK(!rig.master->versionMismatch());
+  CHECK(rig.master->linked());
+  CHECK(rig.slave.streamStarts == 1);
+  CHECK(rig.slave.audioFrames > 0);
+}
+
 void testNoPeer() {
   // Nothing armed: every transfer fails (READY timeout), nothing breaks.
   LoopbackLink link;
@@ -264,6 +300,8 @@ int main() {
   testPeerReportsMismatch();
   testSilenceRehandshake();
   testPeerReset();
+  testStaleHelloIsNotReset();
+  testVersionRecovery();
   testNoPeer();
   if (failures) {
     std::fprintf(stderr, "master_test: %d of %d checks failed\n", failures, checks);

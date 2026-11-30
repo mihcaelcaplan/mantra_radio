@@ -56,6 +56,7 @@ void Master::holdPop(size_t n) {
 void Master::linkLost() {
   peerHello_ = false;
   creditEst_ = 0;
+  lastReplySeq_ = -1;
 }
 
 Master::Result Master::poll(double now) {
@@ -75,6 +76,7 @@ Master::Result Master::poll(double now) {
     log("no good frame for 500 ms, re-handshaking");
     peerHello_ = false;
     creditEst_ = 0;
+    lastReplySeq_ = -1;
     ++stats_.rehandshakes;
   }
 
@@ -88,14 +90,17 @@ Master::Result Master::poll(double now) {
     streamStartPending_ = false;
   }
 
-  // 3. Pack: the batch first, extras, then hello or link.error 1, then audio.
+  // 3. Pack: the batch first, extras, then link.error 1 and/or hello, then
+  // audio. During a mismatch hello keeps going too (errors.md: only hello
+  // and error 1 pass), so a re-flashed peer can complete a handshake.
   FramePacker pk(payload_);
   if (batchBytes_) pk.addBatch(batch_, batchBytes_);
   if (cfg_.hook) cfg_.hook(pk.writer(), now, cfg_.hookCtx);
   if (versionMismatch_) {
     uint8_t* b = pk.writer().reserve(msg::kError, msg::kErrorSize);
     if (b) msg::encodeError(msg::kErrVersion, kVersion, 0, b);
-  } else if (!peerHello_) {
+  }
+  if (!peerHello_) {
     lastHelloXfer_ = stats_.transfers;
     msg::Hello h;
     std::strncpy(h.build, cfg_.build ? cfg_.build : "", sizeof(h.build) - 1);
@@ -145,21 +150,32 @@ void Master::handleReply(double now, size_t sentNow) {
       log("version mismatch: peer major %u, ours %u; link stopped", unsigned(rh.version), unsigned(kVersion));
     versionMismatch_ = true;
     peerHello_ = false;
+    lastReplySeq_ = -1;
     return;
   }
   lastGood_ = now;
+
+  // A backstop re-send repeats the last reply (same seq). Its CRC is good,
+  // so it counts as a sign of life, but everything else in it is old: the
+  // credit, and any hello, stats or log (an old hello would look like a
+  // peer reset). Skip it.
+  if (static_cast<int32_t>(rh.seq) == lastReplySeq_) {
+    ++stats_.staleReplies;
+    creditEst_ -= static_cast<int64_t>(sentNow);
+    return;
+  }
+  lastReplySeq_ = rh.seq;
+  creditEst_ = static_cast<int64_t>(rh.credit) - static_cast<int64_t>(sentNow);
+
+  // A good reply in our major version ends a mismatch, unless the peer
+  // still reports one (link.error 1, below). Its hello then completes the
+  // handshake as usual.
+  const bool wasMismatch = versionMismatch_;
+  versionMismatch_ = false;
+
   if (batchBytes_ && rh.rack == batchSeq_) {  // acked: the next batch may go
     batchBytes_ = 0;
     ++stats_.batchesAcked;
-  }
-  // A backstop re-send repeats the last reply (same seq): stale credit.
-  const bool stale = static_cast<int32_t>(rh.seq) == lastReplySeq_;
-  lastReplySeq_ = rh.seq;
-  if (stale) {
-    ++stats_.staleReplies;
-    creditEst_ -= static_cast<int64_t>(sentNow);
-  } else {
-    creditEst_ = static_cast<int64_t>(rh.credit) - static_cast<int64_t>(sentNow);
   }
 
   MessageReader rd(rp, rh.len);
@@ -173,6 +189,7 @@ void Master::handleReply(double now, size_t sentNow) {
         ++stats_.peerResets;
         peerHello_ = false;
         creditEst_ = 0;
+        lastReplySeq_ = -1;
         continue;
       }
       if (!peerHello_) {
@@ -183,7 +200,7 @@ void Master::handleReply(double now, size_t sentNow) {
       }
       peerHello_ = true;
     } else if (m.type == msg::kError && m.n >= msg::kErrorSize && m.body[0] == msg::kErrVersion) {
-      if (!versionMismatch_)
+      if (!wasMismatch)
         log("peer reports version mismatch (its major %u); link stopped", unsigned(m.body[1]));
       versionMismatch_ = true;
       peerHello_ = false;
@@ -193,6 +210,7 @@ void Master::handleReply(double now, size_t sentNow) {
       log("peer: %.*s", int(m.n), reinterpret_cast<const char*>(m.body));
     }
   }
+  if (wasMismatch && !versionMismatch_) log("peer speaks our version again");
 }
 
 }  // namespace bridge

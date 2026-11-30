@@ -62,7 +62,9 @@ void bridgeTask(void*) {
   for (;;) {
     const double t = nowSec() - t0;
     gTone.deliver(t, master);
-    if (master.poll(t) == bridge::Master::Result::Idle) vTaskDelay(1);  // 1 ms tick (sdkconfig.defaults)
+    // Yield when idle (1 ms tick, sdkconfig.defaults) and after a failure,
+    // so a transfer that fails fast can't starve the idle task's watchdog.
+    if (master.poll(t) != bridge::Master::Result::Transferred) vTaskDelay(1);
 
     if (t >= nextReport) {
       nextReport += 1.0;
