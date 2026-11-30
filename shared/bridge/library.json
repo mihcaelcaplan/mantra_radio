@@ -1,0 +1,7 @@
+{
+  "name": "bridge",
+  "version": "0.1.0",
+  "description": "mantra radio ESP32 <-> Teensy bridge core: framing, CRC-32, stream parser, Transport interface, loopback. Plain C++. See docs/bridge.md.",
+  "frameworks": "*",
+  "platforms": "*"
+}
