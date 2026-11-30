@@ -30,6 +30,7 @@
 
 #include "bridge/master.h"
 #include "bridge/protocol.h"
+#include "bridge/settings_text.h"
 #include "socket_transport.h"
 #include "wav.h"
 
@@ -48,11 +49,13 @@ struct Options {
   bool quiet = false;
   bool virt = false;
   bool linkTest = false;
+  std::vector<std::string> sets;  // --set name=v1,v2 (repeatable)
 };
 
 void usage() {
   std::fprintf(stderr,
-               "usage: esp32_sim [--sock PATH] [--in FILE.wav] [--burst MS] [--seconds S] [--quiet] [--virtual] [--link-test]\n");
+               "usage: esp32_sim [--sock PATH] [--in FILE.wav] [--burst MS] [--seconds S] [--quiet] [--virtual] [--link-test]\n"
+               "                 [--set NAME=V1,V2...]...   e.g. --set filter=1200,0.3 --set source=synth\n");
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -72,6 +75,7 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--quiet") o.quiet = true;
     else if (a == "--virtual") o.virt = true;
     else if (a == "--link-test") o.linkTest = true;
+    else if (a == "--set") { const char* v = val("--set"); if (!v) return false; o.sets.push_back(v); }
     else { usage(); return false; }
   }
   return true;
@@ -141,6 +145,17 @@ int main(int argc, char** argv) {
   if (opt.virt) cfg.hook = addClock;
   cfg.linkTest = opt.linkTest;
   bridge::Master master(link, cfg);
+  for (const std::string& kv : opt.sets) {  // queued now, sent after the handshake
+    const size_t eq = kv.find('=');
+    const std::string name = kv.substr(0, eq);
+    const std::string values = eq == std::string::npos ? "" : kv.substr(eq + 1);
+    bridge::Master::Setting s;
+    const char* err = "";
+    if (!bridge::text::parse(name.c_str(), values.c_str(), s, err) || !master.set(s)) {
+      std::fprintf(stderr, "esp32_sim: --set %s: %s\n", kv.c_str(), err);
+      return 2;
+    }
+  }
 
   using clock = std::chrono::steady_clock;
   const auto t0 = clock::now();
@@ -197,9 +212,7 @@ int main(int argc, char** argv) {
     const bridge::msg::LinkTestCounters& rx = master.linkTestReceived();
     const bridge::msg::LinkTestCounters* rep = master.linkTestReport();
     const uint32_t sent = master.linkTestSent();
-    const bool ok = rep && rep->crcErrors == 0 && rep->patternErrors == 0 && rep->missed == 0 &&
-                    rep->ok + 2 >= sent * 95 / 100 && rx.crcErrors == 0 && rx.patternErrors == 0 &&
-                    rx.missed == 0 && rx.ok >= sent * 95 / 100 && sent > 0;
+    const bool ok = rep && bridge::msg::linkTestPass(*rep, sent) && bridge::msg::linkTestPass(rx, sent);
     std::fprintf(stderr, "esp32_sim: linktest %s  sent %u | ", ok ? "PASS" : "FAIL", unsigned(sent));
     if (rep)
       std::fprintf(stderr, "teensy ok %u crc %u pattern %u missed %u dup %u", unsigned(rep->ok),
@@ -215,10 +228,11 @@ int main(int argc, char** argv) {
   const bridge::Master::Stats& s = master.stats();
   std::fprintf(stderr,
                "esp32_sim: done. transfers %u, timeouts %u, bad replies %u, stale replies %u, "
-               "peer resets %u, re-handshakes %u, batches acked %u, frames sent %llu, hold drops %llu, "
-               "handshake %s\n",
+               "peer resets %u, re-handshakes %u, batches acked %u, settings acked %u (pending %zu), "
+               "frames sent %llu, hold drops %llu, handshake %s\n",
                s.transfers, s.timeouts, s.badReplies, s.staleReplies, s.peerResets, s.rehandshakes,
-               s.batchesAcked, (unsigned long long)s.sentFrames, (unsigned long long)s.holdDrops,
+               s.batchesAcked, master.settingsAcked(), master.settingsPending(), (unsigned long long)s.sentFrames,
+               (unsigned long long)s.holdDrops,
                master.versionMismatch() ? "VERSION MISMATCH" : master.linked() ? "ok" : "NEVER");
   if (const bridge::msg::EngineStats* p = master.peerStats())
     std::fprintf(stderr, "esp32_sim: teensy underruns %u, drift corrections -%u/+%u\n", p->underruns, p->dropped,

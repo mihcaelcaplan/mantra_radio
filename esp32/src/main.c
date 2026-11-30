@@ -11,12 +11,14 @@
 #define AP_SSID "mantra radio"
 
 void bridge_start(void);  // bridge_task.cpp: SPI link to the Teensy
+void bridge_register_http(httpd_handle_t server);  // bridge_task.cpp: example /set, /status
 
 static const char *TAG = "mantra";
 
 static esp_err_t root_get(httpd_req_t *req) {
     static const char page[] =
-        "<!doctype html><html><body><h1>hello world</h1></body></html>";
+        "<!doctype html><html><body><h1>hello world</h1>"
+        "<p>Examples: <a href=\"/status\">status</a> &middot; <a href=\"/set\">settings</a></p></body></html>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
 }
@@ -55,6 +57,7 @@ static void start_http(void) {
         .handler = root_get,
     };
     httpd_register_uri_handler(server, &root);
+    bridge_register_http(server);  // example endpoints, not the final control API
 }
 
 void app_main(void) {

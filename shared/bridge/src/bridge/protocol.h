@@ -115,12 +115,15 @@ struct LinkTestCounters {
   uint32_t ok = 0;             // link.test received, pattern correct
   uint32_t crcErrors = 0;      // frames with a bad CRC / magic / length
   uint32_t patternErrors = 0;  // good CRC, wrong fill or too short
-  uint32_t missed = 0;         // counter gaps (frames that never arrived)
+  uint32_t missed = 0;         // counter gaps not explained by a CRC error: frames that never arrived
   uint32_t duplicates = 0;     // same counter again (stale or re-sent)
   uint32_t lastCounter = 0;
   bool any = false;            // lastCounter valid
+  uint32_t crcAtLastOk = 0;    // local only (not on the wire): crcErrors at the last good link.test
 
-  // Call for every link.test received in a good frame.
+  // Call for every link.test received in a good frame. A gap is first
+  // explained by the CRC errors seen since the last good one (their counters
+  // were lost with the frame); only the rest counts as missed.
   void received(bool patternOk, uint32_t counter) {
     if (!patternOk) {
       ++patternErrors;
@@ -128,13 +131,29 @@ struct LinkTestCounters {
     }
     ++ok;
     if (any) {
-      if (counter == lastCounter) ++duplicates;
-      else if (counter > lastCounter + 1) missed += counter - lastCounter - 1;
+      if (counter == lastCounter) {
+        ++duplicates;
+      } else if (counter > lastCounter + 1) {
+        const uint32_t gap = counter - lastCounter - 1;
+        const uint32_t explained = crcErrors - crcAtLastOk;
+        missed += gap > explained ? gap - explained : 0;
+      }
     }
+    crcAtLastOk = crcErrors;
     lastCounter = counter;
     any = true;
   }
 };
+
+// The link test's PASS rule, the one place it is defined (bring-up.md step
+// 3): over a step of `sent` frames, the receiver saw no CRC, pattern or
+// missed errors and at least 95% arrived ok. Duplicates are reported but
+// not judged: a READY-backstop re-send legitimately repeats a counter. Use
+// counters for one step (difference the slave's cumulative report).
+inline bool linkTestPass(const LinkTestCounters& c, uint32_t sent) {
+  return sent > 0 && c.crcErrors == 0 && c.patternErrors == 0 && c.missed == 0 &&
+         static_cast<uint64_t>(c.ok) * 100 + 200 >= static_cast<uint64_t>(sent) * 95;
+}
 
 // ---- link.test_report (24 bytes, slave -> master): the slave's counters.
 constexpr uint16_t kLinkTestReportSize = 24;

@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
   bool mismatch = false; // the master's major version differs: answer link.error 1 only
   uint16_t lastAccepted = 0;  // reliable batches: rack
   bridge::LinkTestResponder linkTest;  // bench mode: answers link.test
-  uint32_t batches = 0, streamStarts = 0;
+  uint32_t batches = 0, streamStarts = 0, settingsRx = 0;
   double nextStats = 0;
   uint64_t blocksDone = 0;
 
@@ -197,6 +197,7 @@ int main(int argc, char** argv) {
           masterHello = true;
           lastAccepted = 0;  // a handshake restarts the batch count
         }
+        if (m.type == bridge::msg::kSynthParam || m.type == bridge::msg::kFxParam) ++settingsRx;  // new batches only
         if (m.type == bridge::msg::kStreamControl && m.n >= 1 && m.body[0] == bridge::msg::kStreamStart) {
           ++streamStarts;
           engine.setSource(Engine::Source::Stream);
@@ -231,8 +232,8 @@ int main(int argc, char** argv) {
   const Engine::Stats& es = engine.stats();
   std::fprintf(stderr,
                "dummy_peer: done. blocks %u, underruns %u, drift -%u/+%u, fifo push drops %u, "
-               "bad frames %u, backstops %u, batches %u, stream starts %u, link tests ok %u\n",
+               "bad frames %u, backstops %u, batches %u, stream starts %u, settings %u, link tests ok %u\n",
                es.blocks, es.underruns, es.dropped, es.repeated, pushDrops, crcErrors, link.backstops(),
-               batches, streamStarts, linkTest.counters().ok);
+               batches, streamStarts, settingsRx, linkTest.counters().ok);
   return 0;
 }

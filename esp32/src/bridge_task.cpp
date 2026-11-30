@@ -1,11 +1,16 @@
 // The bridge on the ESP32: bridge::Master (shared/bridge, the same code the
 // host sim runs) over the SPI master, fed by a stand-in for A2DP.
 // Not yet run on hardware.
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
+#include "a2dp_sink.h"
 #include "bridge/master.h"
+#include "bridge/settings_text.h"
+#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_spi_master.h"
 #include "esp_timer.h"
@@ -18,8 +23,9 @@ const char* TAG = "bridge";
 constexpr double kRate = 44100.0;
 constexpr size_t kHoldFrames = 8192;  // 32 KB, 186 ms (flow-control.md)
 
-// Stand-in for A2DP until phase 2: a 440 Hz tone, delivered in real time.
-class ToneSource {
+// Stand-in for A2DP (env esp32dev_tone): a 440 Hz tone, in real time, for
+// bench audio without a phone.
+class [[maybe_unused]] ToneSource {
  public:
   // Frames that have "arrived" by time t, pushed into the master.
   void deliver(double t, bridge::Master& m) {
@@ -45,8 +51,13 @@ void logLine(const char* line, void*) { ESP_LOGI(TAG, "%s", line); }
 double nowSec() { return esp_timer_get_time() / 1e6; }
 
 int16_t gHold[2 * kHoldFrames];  // static: 32 KB, no heap churn
+std::atomic<bridge::Master*> gMaster{nullptr};  // for the example HTTP endpoints; set once by the bridge task
 EspSpiMaster gSpi;
+#ifdef BRIDGE_TONE
 ToneSource gTone;
+#else
+int16_t gPcm[2 * 512];  // one hand-off chunk from the A2DP ring
+#endif
 
 [[maybe_unused]] void bridgeTask(void*) {  // unused in link-test builds
   bridge::Master::Config cfg;
@@ -56,13 +67,18 @@ ToneSource gTone;
   cfg.build = "esp32";
   cfg.log = logLine;
   static bridge::Master master(gSpi, cfg);  // ~5 KB of buffers: keep off the task stack
+  gMaster = &master;
 
   const double t0 = nowSec();
   double nextReport = 1.0;
   uint32_t lastTransfers = 0;
   for (;;) {
     const double t = nowSec() - t0;
+#ifdef BRIDGE_TONE
     gTone.deliver(t, master);
+#else
+    for (size_t n; (n = a2dp::read(gPcm, 512)) > 0;) master.pushAudio(gPcm, n);
+#endif
     // Yield when idle (1 ms tick, sdkconfig.defaults) and after a failure,
     // so a transfer that fails fast can't starve the idle task's watchdog.
     if (master.poll(t) != bridge::Master::Result::Transferred) vTaskDelay(1);
@@ -75,6 +91,12 @@ ToneSource gTone;
                master.versionMismatch() ? "VERSION MISMATCH" : master.linked() ? "linked" : "no peer",
                unsigned(s.transfers - lastTransfers), unsigned(s.timeouts), unsigned(master.held()),
                (unsigned long long)s.holdDrops, p ? unsigned(p->fifoFill) : 0u, p ? unsigned(p->underruns) : 0u);
+#ifndef BRIDGE_TONE
+      const a2dp::Status a = a2dp::status();
+      ESP_LOGI(TAG, "a2dp: %s%s  %u Hz  rejected %u B  ring overflow %u B", a.connected ? "connected" : "idle",
+               a.streaming ? ", streaming" : "", unsigned(a.sampleRate), unsigned(a.rejectedBytes),
+               unsigned(a.overflowBytes));
+#endif
       lastTransfers = s.transfers;
     }
   }
@@ -119,18 +141,22 @@ void linkTestTask(void*) {
       char teensy[96];
       bool teensyOk = false;
       if (rep && haveBase) {
-        const uint32_t ok = rep->ok - base.ok, crc = rep->crcErrors - base.crcErrors;
-        const uint32_t pat = rep->patternErrors - base.patternErrors, mis = rep->missed - base.missed;
-        const uint32_t dup = rep->duplicates - base.duplicates;
-        std::snprintf(teensy, sizeof(teensy), "teensy ok %u crc %u pattern %u missed %u dup %u", unsigned(ok),
-                      unsigned(crc), unsigned(pat), unsigned(mis), unsigned(dup));
-        teensyOk = crc == 0 && pat == 0 && mis == 0 && ok + 2 >= sent * 95 / 100;
+        bridge::msg::LinkTestCounters d;  // this step only
+        d.ok = rep->ok - base.ok;
+        d.crcErrors = rep->crcErrors - base.crcErrors;
+        d.patternErrors = rep->patternErrors - base.patternErrors;
+        d.missed = rep->missed - base.missed;
+        d.duplicates = rep->duplicates - base.duplicates;
+        std::snprintf(teensy, sizeof(teensy), "teensy ok %u crc %u pattern %u missed %u dup %u", unsigned(d.ok),
+                      unsigned(d.crcErrors), unsigned(d.patternErrors), unsigned(d.missed),
+                      unsigned(d.duplicates));
+        teensyOk = bridge::msg::linkTestPass(d, sent);
       } else {
         std::snprintf(teensy, sizeof(teensy), "teensy no report");
       }
-      const bool espOk = rx.crcErrors == 0 && rx.patternErrors == 0 && rx.missed == 0 && rx.ok >= sent * 95 / 100;
+      const bool espOk = bridge::msg::linkTestPass(rx, sent);
       ESP_LOGI(TAG, "linktest %d MHz mode %d: %s  sent %u | %s | esp32 ok %u crc %u pattern %u missed %u dup %u%s",
-               mhz, EspSpiMaster::kMode, teensyOk && espOk && sent > 0 ? "PASS" : "FAIL", unsigned(sent), teensy,
+               mhz, EspSpiMaster::kMode, teensyOk && espOk ? "PASS" : "FAIL", unsigned(sent), teensy,
                unsigned(rx.ok), unsigned(rx.crcErrors), unsigned(rx.patternErrors), unsigned(rx.missed),
                unsigned(rx.duplicates),
                master.stats().timeouts > timeouts0 ? "  (READY timeouts)" : "");
@@ -139,7 +165,108 @@ void linkTestTask(void*) {
 }
 #endif
 
+// ---- EXAMPLE endpoints, for the bench and as a usage example of
+// Master::set(). Not the final control API (that's still to be designed).
+//   GET /set                           list the settings
+//   GET /set?param=filter&v=1200,0.3   queue one (bridge/settings_text.h)
+//   GET /status                        link, settings and Bluetooth state
+
+void urlDecode(char* s) {
+  char* o = s;
+  for (; *s; ++s) {
+    if (*s == '%' && s[1] && s[2]) {
+      char hex[3] = {s[1], s[2], 0};
+      *o++ = static_cast<char>(std::strtol(hex, nullptr, 16));
+      s += 2;
+    } else {
+      *o++ = *s == '+' ? ' ' : *s;
+    }
+  }
+  *o = 0;
+}
+
+esp_err_t sendText(httpd_req_t* req, const char* status, const char* text) {
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t handleSet(httpd_req_t* req) {
+  char query[128] = {}, name[24] = {}, values[80] = {};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "param", name, sizeof(name)) != ESP_OK) {
+    static char help[1400];
+    size_t n = 0;
+    int len = 0;
+    const bridge::text::Entry* t = bridge::text::table(n);
+    len += std::snprintf(help + len, sizeof(help) - len, "usage: /set?param=NAME&v=V1,V2,...\n\n");
+    for (size_t i = 0; i < n && len < int(sizeof(help)); ++i)
+      len += std::snprintf(help + len, sizeof(help) - len, "%-11s %s\n", t[i].name, t[i].help);
+    return sendText(req, "200 OK", help);
+  }
+  httpd_query_key_value(query, "v", values, sizeof(values));  // optional (clearadsr)
+  urlDecode(name);
+  urlDecode(values);
+
+  bridge::Master* m = gMaster.load();
+  if (!m) return sendText(req, "503 Service Unavailable", "bridge not running (link test build?)\n");
+  bridge::Master::Setting s;
+  const char* err = "";
+  char msg[256];  // name (24) + values (80) + text: sized for -Werror=format-truncation
+  if (!bridge::text::parse(name, values, s, err)) {
+    std::snprintf(msg, sizeof(msg), "%s: %s (see /set)\n", name, err);
+    return sendText(req, "400 Bad Request", msg);
+  }
+  if (!m->set(s)) return sendText(req, "503 Service Unavailable", "settings queue full, try again\n");
+  std::snprintf(msg, sizeof(msg), "queued %s %s (link %s; %u acked so far)\n", name, values,
+                m->linked() ? "up" : "down: sent after the handshake", unsigned(m->settingsAcked()));
+  return sendText(req, "200 OK", msg);
+}
+
+esp_err_t handleStatus(httpd_req_t* req) {
+  char msg[400];
+  int len = 0;
+  bridge::Master* m = gMaster.load();
+  if (m) {
+    const bridge::Master::Stats& s = m->stats();
+    const bridge::msg::EngineStats* p = m->peerStats();
+    len += std::snprintf(msg + len, sizeof(msg) - len,
+                         "link: %s\ntransfers %u  timeouts %u  bad replies %u\nhold %u frames  dropped %llu\n"
+                         "settings acked %u  pending %u\n",
+                         m->versionMismatch() ? "VERSION MISMATCH" : m->linked() ? "up" : "down",
+                         unsigned(s.transfers), unsigned(s.timeouts), unsigned(s.badReplies), unsigned(m->held()),
+                         (unsigned long long)s.holdDrops, unsigned(m->settingsAcked()),
+                         unsigned(m->settingsPending()));
+    if (p)
+      len += std::snprintf(msg + len, sizeof(msg) - len, "teensy fifo %u  underruns %u  drift -%u/+%u  cpu %.1f%%\n",
+                           unsigned(p->fifoFill), unsigned(p->underruns), unsigned(p->dropped),
+                           unsigned(p->repeated), p->cpuX100 / 100.0);
+  } else {
+    len += std::snprintf(msg + len, sizeof(msg) - len, "bridge not running (link test build?)\n");
+  }
+#if !defined(BRIDGE_TONE) && !defined(BRIDGE_LINK_TEST)
+  const a2dp::Status a = a2dp::status();
+  std::snprintf(msg + len, sizeof(msg) - len, "bluetooth: %s%s  %u Hz\n", a.connected ? "connected" : "idle",
+                a.streaming ? ", streaming" : "", unsigned(a.sampleRate));
+#endif
+  return sendText(req, "200 OK", msg);
+}
+
 }  // namespace
+
+// Called by main.c's start_http(). Example endpoints: see above.
+extern "C" void bridge_register_http(httpd_handle_t server) {
+  static httpd_uri_t set = {};
+  set.uri = "/set";
+  set.method = HTTP_GET;
+  set.handler = handleSet;
+  static httpd_uri_t status = {};
+  status.uri = "/status";
+  status.method = HTTP_GET;
+  status.handler = handleStatus;
+  httpd_register_uri_handler(server, &set);
+  httpd_register_uri_handler(server, &status);
+}
 
 extern "C" void bridge_start(void) {
   if (!gSpi.begin(EspSpiMaster::Pins{})) {
@@ -151,6 +278,9 @@ extern "C" void bridge_start(void) {
   ESP_LOGW(TAG, "link test build: no audio, sweeping the SPI clock (mode %d)", EspSpiMaster::kMode);
   xTaskCreatePinnedToCore(linkTestTask, "linktest", 6144, nullptr, 5, nullptr, 1);
 #else
+#ifndef BRIDGE_TONE
+  if (!a2dp::start("mantra radio")) ESP_LOGE(TAG, "A2DP sink failed to start; bridge runs without audio");
+#endif
   xTaskCreatePinnedToCore(bridgeTask, "bridge", 6144, nullptr, 5, nullptr, 1);
 #endif
 }

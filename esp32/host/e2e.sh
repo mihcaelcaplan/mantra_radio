@@ -32,6 +32,22 @@ for BURST in 0 60; do
     fail "no engine.stats received"
   fi
 done
+# Settings over the bridge (the ESP32's /set path): typed synth, fx and
+# engine messages in reliable batches, acked by the real dispatcher.
+"$TEENSY_SIM" --bridge "$SOCK" --virtual > /dev/null 2> build/teensy.log &
+PEER=$!
+sleep 0.3
+./build/esp32_sim --sock "$SOCK" --seconds 2 --quiet --virtual \
+  --set filter=1200,0.3 --set reverb=0.7,0.25 --set adsr=0.01,0.3,0.6,0.8 --set gain=0.8 2> build/sim.log
+SIM=$?
+wait $PEER
+echo "--- teensy_sim, settings"
+grep -E "done" build/sim.log | sed 's/^/  /'
+grep -iE "busy|bad msg|error" build/teensy.log | sed 's/^/  teensy: /' | head -3
+[ $SIM -eq 0 ] || fail "handshake (settings run)"
+grep -q "settings acked 4 (pending 0)" build/sim.log || fail "settings not all acked"
+if grep -qE "busy [1-9]|bad msgs [1-9]" build/teensy.log; then fail "teensy_sim rejected settings"; fi
+
 # Link test (bench bring-up path) against the real dispatcher. Skipped,
 # not failed, until teensy_sim answers link.test (no report comes back).
 "$TEENSY_SIM" --bridge "$SOCK" --virtual > /dev/null 2> build/teensy.log &

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "bridge_task.cpp" "esp_spi_master.cpp"
+    SRCS "main.c" "bridge_task.cpp" "esp_spi_master.cpp" "a2dp_sink.cpp"
     PRIV_REQUIRES esp_wifi esp_netif esp_event esp_http_server nvs_flash
-                  esp_driver_spi esp_driver_gpio esp_timer
+                  esp_driver_spi esp_driver_gpio esp_timer bt esp_ringbuf
 )

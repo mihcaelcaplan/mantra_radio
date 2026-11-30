@@ -44,6 +44,14 @@ run "peer reset at 2 s" "--reset-at 2" "--burst 0"
 streams_cleanly
 grep -q "peer resets 1," build/sim.log || fail "peer reset not detected"
 
+# Master::set() end to end: a synth.param and an fx.param reach the peer,
+# and are sent again after the peer resets (errors.md: peer reset).
+run "settings, peer reset at 2 s" "--reset-at 2" "--burst 0 --set filter=1200,0.3 --set reverb=0.7,0.25"
+grep "settings" build/peer.log | sed 's/^/  /'
+streams_cleanly
+grep -q "peer resets 1," build/sim.log || fail "peer reset not detected"
+grep -q "settings 4," build/peer.log || fail "settings not re-sent after the reset (want 2 + 2)"
+
 run "version mismatch" "--version 2" "--burst 0"
 [ $SIM -ne 0 ] || fail "mismatched versions hand-shook"
 grep -q "version mismatch" build/sim.log || fail "mismatch not reported"

@@ -10,6 +10,7 @@
 #include "bridge/master.h"
 #include "bridge/packer.h"
 #include "bridge/protocol.h"
+#include "bridge/settings_text.h"
 
 using namespace bridge;
 
@@ -28,6 +29,7 @@ int checks = 0;
 // A minimal Teensy: answers hellos, accepts and acks batches, reports a
 // credit, counts audio. Knobs let tests misbehave.
 struct Slave {
+  explicit Slave(LoopbackLink& l) : link(l) {}
   LoopbackLink& link;
   uint8_t version = kVersion;
   uint16_t credit = 16384;
@@ -38,11 +40,21 @@ struct Slave {
   uint16_t seq = 0, lastAccepted = 0;
   uint32_t frames = 0, audioFrames = 0, maxAudioInFrame = 0, streamStarts = 0, dupBatches = 0;
   uint32_t errorsVersion = 0;
+  uint32_t settings = 0, batchMaxBytes = 0;
+  msg::Param lastSynth, lastFx;
+  uint8_t lastSource = 0xFF;
+  float lastGain = -1;
+  bool busyOnce = false;     // answer the next settings batch with link.error 3 (Busy)
   uint8_t reply[kTransferSize] = {};
 
+  uint8_t busyType = 0;
   void build(bool hello) {
     uint8_t pl[kMaxPayload];
     MessageWriter w(pl);
+    if (busyType) {
+      msg::encodeError(msg::kErrBusy, busyType, lastAccepted, w.reserve(msg::kError, msg::kErrorSize));
+      busyType = 0;
+    }
     if (hello) {
       msg::Hello h;
       std::strncpy(h.build, "slave", sizeof(h.build) - 1);
@@ -78,7 +90,18 @@ struct Slave {
       }
       MessageReader r(p, h.len);
       Message m;
+      uint32_t batchBytes = 0;
       while (r.next(m)) {
+        if (fresh && msg::isReliable(m.type)) batchBytes += messageSpace(m.n);
+        if (fresh && (m.type == msg::kSynthParam || m.type == msg::kFxParam) && busyOnce) {
+          busyOnce = false;
+          busyType = m.type;  // dropped: reply link.error 3
+          continue;
+        }
+        if (fresh && m.type == msg::kSynthParam) { msg::decode(m, lastSynth); ++settings; }
+        if (fresh && m.type == msg::kFxParam) { msg::decode(m, lastFx); ++settings; }
+        if (fresh && m.type == msg::kEngineSource) { lastSource = m.body[0]; ++settings; }
+        if (fresh && m.type == msg::kEngineGain) { lastGain = msg::getF32(m.body); ++settings; }
         // link.error 1 travels outside batches (messages.md: "R (code 1: U)").
         const bool versionError = m.type == msg::kError && m.n >= 1 && m.body[0] == msg::kErrVersion;
         if (msg::isReliable(m.type) && !fresh && !versionError) continue;
@@ -94,6 +117,7 @@ struct Slave {
           if (n > maxAudioInFrame) maxAudioInFrame = n;
         }
       }
+      if (batchBytes > batchMaxBytes) batchMaxBytes = batchBytes;
     }
     if (silent) return;
     if (!repeatReply) build(hello);  // else: arm the same bytes again
@@ -103,7 +127,7 @@ struct Slave {
 
 struct Rig {
   LoopbackLink link;
-  Slave slave{link, kVersion};
+  Slave slave{link};
   std::vector<int16_t> hold = std::vector<int16_t>(2 * 8192);
   Master::Config cfg;
   Master* master = nullptr;
@@ -274,6 +298,115 @@ void testVersionRecovery() {
   CHECK(rig.slave.audioFrames > 0);
 }
 
+// ---- settings
+
+Master::Setting setting(const char* name, const char* values) {
+  Master::Setting s;
+  const char* err = nullptr;
+  bool ok = text::parse(name, values, s, err);
+  CHECK(ok);
+  return s;
+}
+
+void testSettingsText() {
+  Master::Setting s;
+  const char* err = nullptr;
+  CHECK(text::parse("filter", "1200,0.3", s, err) && s.type == msg::kSynthParam && s.p.id == msg::kSynthFilter);
+  CHECK(s.p.v[0] == 1200.0f && s.p.v[1] == 0.3f);
+  CHECK(text::parse("reverb", "0.7,0.25", s, err) && s.type == msg::kFxParam && s.p.id == msg::kFxReverb);
+  CHECK(text::parse("adsr", "0.01,0.3,0.6,0.8", s, err) && s.p.v[3] == 0.8f);
+  CHECK(text::parse("clearadsr", "", s, err) && s.p.id == msg::kSynthClearAdsr);
+  CHECK(text::parse("algorithm", "-1", s, err) && s.p.v[0] == -1.0f);
+  CHECK(text::parse("source", "stream", s, err) && s.type == msg::kEngineSource && s.p.v[0] == 3.0f);
+  CHECK(text::parse("source", "2", s, err) && s.p.v[0] == 2.0f);
+  CHECK(!text::parse("source", "radio", s, err));
+  CHECK(!text::parse("source", "7", s, err));
+  CHECK(!text::parse("nope", "1", s, err) && std::strcmp(err, "unknown setting") == 0);
+  CHECK(!text::parse("filter", "1200", s, err) && std::strcmp(err, "wrong number of values") == 0);
+  CHECK(!text::parse("filter", "1200,x", s, err));
+  CHECK(!text::parse("adsr", "1,2,3,4,5", s, err));
+  CHECK(!text::parse("gain", "0.5;", s, err));
+}
+
+void testSettingsSent() {
+  Rig rig;
+  rig.run(0.2);
+  CHECK(rig.master->linked());
+  // Queue a few, including two values for the same id: only the last goes.
+  CHECK(rig.master->set(setting("filter", "800,0.1")));
+  CHECK(rig.master->set(setting("filter", "1200,0.3")));
+  CHECK(rig.master->set(setting("reverb", "0.7,0.25")));
+  CHECK(rig.master->set(setting("source", "synth")));
+  CHECK(rig.master->set(setting("gain", "0.8")));
+  rig.run(0.05);
+  CHECK(rig.slave.lastSynth.id == msg::kSynthFilter && rig.slave.lastSynth.v[0] == 1200.0f);
+  CHECK(rig.slave.lastFx.id == msg::kFxReverb && rig.slave.lastFx.v[1] == 0.25f);
+  CHECK(rig.slave.lastSource == 2 && rig.slave.lastGain == 0.8f);
+  CHECK(rig.slave.settings == 4);  // coalesced: one filter
+  CHECK(rig.master->settingsAcked() == 4 && rig.master->settingsPending() == 0);
+
+  // Many at once: batches stay within 256 bytes, all arrive.
+  const char* names[] = {"brightness", "glide", "mono", "tune", "algorithm", "feedback", "tempo"};
+  const char* vals[] = {"0.4", "0.1", "1", "-2", "5", "3", "120"};
+  for (int i = 0; i < 7; ++i) CHECK(rig.master->set(setting(names[i], vals[i])));
+  CHECK(rig.master->set(setting("adsr", "0.01,0.3,0.6,0.8")));
+  CHECK(rig.master->set(setting("vibrato", "5,0.2")));
+  CHECK(rig.master->set(setting("tremolo", "4,0.1")));
+  CHECK(rig.master->set(setting("chorus", "0.8,0.5")));
+  CHECK(rig.master->set(setting("delay", "0.3,0.4,0.2")));
+  rig.run(0.1);
+  CHECK(rig.slave.settings == 4 + 12);
+  CHECK(rig.slave.batchMaxBytes <= 256);
+  CHECK(rig.master->settingsPending() == 0);
+  CHECK(rig.slave.audioFrames > 0);  // audio kept flowing alongside
+  CHECK(rig.master->stats().holdDrops == 0);
+}
+
+void testSettingsResentAfterReset() {
+  Rig rig;
+  rig.run(0.2);
+  CHECK(rig.master->set(setting("filter", "1500,0.2")));
+  rig.run(0.05);
+  const uint32_t before = rig.slave.settings;
+  rig.slave.seq = 0;
+  rig.slave.lastAccepted = 0;
+  rig.slave.lastSynth = msg::Param();
+  rig.slave.sayHelloNext = true;  // the Teensy rebooted and forgot everything
+  rig.run(0.3);
+  CHECK(rig.master->stats().peerResets == 1);
+  CHECK(rig.slave.settings == before + 1);  // filter sent again
+  CHECK(rig.slave.lastSynth.id == msg::kSynthFilter && rig.slave.lastSynth.v[0] == 1500.0f);
+}
+
+void testSettingsBusy() {
+  Rig rig;
+  rig.run(0.2);
+  rig.slave.busyOnce = true;  // the Teensy's settings queue is full once
+  CHECK(rig.master->set(setting("brightness", "0.3")));
+  rig.run(0.05);
+  CHECK(rig.slave.settings == 1);  // re-sent after link.error 3, then applied
+  CHECK(rig.slave.lastSynth.id == msg::kSynthBrightness && rig.slave.lastSynth.v[0] == 0.3f);
+}
+
+void testSettingsQueueAndInvalid() {
+  LoopbackLink link;
+  std::vector<int16_t> hold(2 * 64);
+  Master::Config cfg;
+  cfg.hold = hold.data();
+  cfg.holdFrames = 64;
+  Master m(link.master(), cfg);
+  Master::Setting bad;
+  bad.type = msg::kSynthParam;
+  bad.p.id = 99;
+  CHECK(!m.set(bad));
+  bad.type = 0x77;
+  CHECK(!m.set(bad));
+  // The hand-off queue holds 32 until poll() drains it.
+  int accepted = 0;
+  for (int i = 0; i < 40; ++i) accepted += m.set(setting("gain", "0.5")) ? 1 : 0;
+  CHECK(accepted == 32);
+}
+
 // ---- link.test
 
 void testPrbs() {
@@ -303,6 +436,31 @@ void testPrbs() {
   k.received(true, 9);   // duplicate
   k.received(false, 0);  // pattern error
   CHECK(k.ok == 4 && k.missed == 2 && k.duplicates == 1 && k.patternErrors == 1 && k.lastCounter == 9);
+
+  // A gap after CRC errors: those frames arrived (corrupt), so not missed.
+  msg::LinkTestCounters g;
+  g.received(true, 1);
+  g.crcErrors += 2;        // two corrupt frames...
+  g.received(true, 5);     // ...then a gap of 3: 2 explained, 1 never arrived
+  CHECK(g.missed == 1);
+  g.received(true, 6);
+  CHECK(g.missed == 1);
+
+  // The PASS rule.
+  msg::LinkTestCounters p;
+  p.ok = 99;
+  CHECK(msg::linkTestPass(p, 100));
+  p.duplicates = 3;
+  CHECK(msg::linkTestPass(p, 100));  // duplicates aren't judged
+  p.ok = 90;
+  CHECK(!msg::linkTestPass(p, 100)); // under 95%
+  p.ok = 99;
+  p.missed = 1;
+  CHECK(!msg::linkTestPass(p, 100));
+  p.missed = 0;
+  p.crcErrors = 1;
+  CHECK(!msg::linkTestPass(p, 100));
+  CHECK(!msg::linkTestPass(msg::LinkTestCounters(), 0));  // nothing sent: no pass
 }
 
 // A link-test slave over LoopbackLink: poll, count, reply (arm after poll).
@@ -395,12 +553,12 @@ void testLinkTestFaults() {
   }
   const msg::LinkTestCounters& sl = slave.lt.counters();
   CHECK(sl.crcErrors == 2);  // frame 50 corrupt, frame 120 zeros
-  CHECK(sl.missed == 2);     // their counters are gaps
+  CHECK(sl.missed == 0);     // both gaps are explained by those CRC errors
   CHECK(sl.ok == 198);
   CHECK(sl.patternErrors == 0);
   const msg::LinkTestCounters& rx = m.linkTestReceived();
   CHECK(rx.crcErrors == 1);  // reply 80
-  CHECK(rx.missed == 1);
+  CHECK(rx.missed == 0);     // its gap is explained by the CRC error
   CHECK(rx.ok == 198);       // 199 test replies (the first predates test mode), minus corrupt reply 80
   CHECK(m.linkTestReport() && m.linkTestReport()->crcErrors == 2);
 }
@@ -451,6 +609,11 @@ int main() {
   testPeerReset();
   testStaleHelloIsNotReset();
   testVersionRecovery();
+  testSettingsText();
+  testSettingsSent();
+  testSettingsResentAfterReset();
+  testSettingsBusy();
+  testSettingsQueueAndInvalid();
   testPrbs();
   testLinkTestClean();
   testLinkTestFaults();

@@ -15,11 +15,17 @@
 //    handshake, resent with the same rseq until acked (reliability.md)
 //  - a stale (backstop) reply counts as a sign of life and nothing else
 //
+// Settings (synth.param, fx.param, engine.*) are queued with set() from one
+// other task (e.g. the HTTP server) through a lock-free queue, coalesced by
+// id (latest value wins), sent in reliable batches of at most 256 bytes, and
+// all re-sent after every handshake (errors.md: peer reset).
+//
 // Config::linkTest switches to bench bring-up: every poll() runs a transfer
 // carrying only a full-width link.test (no hello, no audio), and checks the
 // slave's link.test and link.test_report coming back (protocol.h).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -60,6 +66,14 @@ class Master {
     bool linkTest = false;  // bench mode: link.test only, back to back
   };
 
+  // One setting on its way to the Teensy. type is the message type
+  // (msg::kSynthParam, kFxParam, kEngineSource, kEngineGain, kEngineTone);
+  // for the engine messages, the values are in p.v (source: v[0] = wire value).
+  struct Setting {
+    uint8_t type = 0;
+    msg::Param p;
+  };
+
   static constexpr double kBlockSec = 128.0 / 44100.0;  // streaming cadence
   static constexpr double kIdleSec = 0.010;             // handshake, telemetry, credit
   static constexpr double kSilenceSec = 0.5;            // no good frame: hand-shake again
@@ -72,6 +86,13 @@ class Master {
   Result poll(double now);
   // The transport lost its connection (host sockets): forget the peer.
   void linkLost();
+
+  // Queues a setting; safe from ONE other task (single producer). False if
+  // the hand-off queue is full or the setting is invalid.
+  bool set(const Setting& s);
+  // Settings sent and acked so far, and how many are still waiting.
+  uint32_t settingsAcked() const { return settingsAcked_; }
+  size_t settingsPending() const;
 
   bool linked() const { return peerHello_; }
   bool versionMismatch() const { return versionMismatch_; }
@@ -94,6 +115,26 @@ class Master {
   size_t holdPeek(int16_t* out, size_t n) const;
   void handleReply(double now, size_t sentNow);
   Result pollLinkTest(double now);
+  void drainSettings();
+  void markAllPending();
+  size_t buildBatch(uint8_t* out);  // the next batch's messages; 0 = nothing to send
+
+  // Slots for coalescing: synth ids 1..11, fx ids 1..5, engine source/gain/tone.
+  static constexpr int kSynthSlots = 12, kFxSlots = 6;
+  enum EngineSlot { kSlotSource, kSlotGain, kSlotTone, kEngineSlots };
+  struct Slot {
+    bool set = false;      // a value has been given (re-sent after handshakes)
+    bool pending = false;  // not yet in an acked batch
+    msg::Param p;
+  };
+  Slot synth_[kSynthSlots], fx_[kFxSlots], engine_[kEngineSlots];
+  Slot* slotFor(const Setting& s);
+
+  // Single-producer / single-consumer hand-off from set() to poll().
+  static constexpr uint32_t kSetQueue = 32;
+  Setting setQ_[kSetQueue];
+  std::atomic<uint32_t> setHead_{0}, setTail_{0};
+  uint32_t settingsInBatch_ = 0, settingsAcked_ = 0;
 
   MasterTransport& t_;
   Config cfg_;

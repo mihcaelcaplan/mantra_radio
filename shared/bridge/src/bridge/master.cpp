@@ -53,6 +53,102 @@ void Master::holdPop(size_t n) {
   holdSize_ -= n;
 }
 
+Master::Slot* Master::slotFor(const Setting& s) {
+  switch (s.type) {
+    case msg::kSynthParam: return s.p.id >= 1 && s.p.id < kSynthSlots ? &synth_[s.p.id] : nullptr;
+    case msg::kFxParam: return s.p.id >= 1 && s.p.id < kFxSlots ? &fx_[s.p.id] : nullptr;
+    case msg::kEngineSource: return &engine_[kSlotSource];
+    case msg::kEngineGain: return &engine_[kSlotGain];
+    case msg::kEngineTone: return &engine_[kSlotTone];
+    default: return nullptr;
+  }
+}
+
+bool Master::set(const Setting& s) {
+  if (!slotFor(s)) return false;
+  const uint32_t h = setHead_.load(std::memory_order_relaxed);
+  if (h - setTail_.load(std::memory_order_acquire) >= kSetQueue) return false;
+  setQ_[h % kSetQueue] = s;
+  setHead_.store(h + 1, std::memory_order_release);
+  return true;
+}
+
+void Master::drainSettings() {
+  uint32_t t = setTail_.load(std::memory_order_relaxed);
+  const uint32_t h = setHead_.load(std::memory_order_acquire);
+  for (; t != h; ++t) {
+    const Setting& s = setQ_[t % kSetQueue];
+    if (Slot* slot = slotFor(s)) {
+      slot->p = s.p;
+      slot->set = true;
+      slot->pending = true;  // latest value wins
+    }
+  }
+  setTail_.store(t, std::memory_order_release);
+}
+
+void Master::markAllPending() {
+  for (Slot& s : synth_) s.pending = s.set;
+  for (Slot& s : fx_) s.pending = s.set;
+  for (Slot& s : engine_) s.pending = s.set;
+}
+
+size_t Master::settingsPending() const {
+  size_t n = 0;
+  for (const Slot& s : synth_) n += s.pending;
+  for (const Slot& s : fx_) n += s.pending;
+  for (const Slot& s : engine_) n += s.pending;
+  return n;
+}
+
+size_t Master::buildBatch(uint8_t* out) {
+  // flow-control.md: keep batches to ~256 bytes while streaming, so audio
+  // still gets most of each frame.
+  constexpr size_t kBatchCap = 256;
+  MessageWriter w(out, kBatchCap);
+  settingsInBatch_ = 0;
+  if (streamStartPending_) {
+    const uint8_t op = msg::kStreamStart;
+    if (!w.add(msg::kStreamControl, &op, 1)) return 0;
+    streamStartPending_ = false;
+  }
+  auto addParam = [&](uint8_t type, Slot& s) {
+    if (!s.pending) return;
+    uint8_t* b = w.reserve(type, msg::kParamSize);
+    if (!b) return;  // full: next batch
+    msg::encode(s.p, b);
+    s.pending = false;
+    ++settingsInBatch_;
+  };
+  auto addEngine = [&](EngineSlot k) {
+    Slot& s = engine_[k];
+    if (!s.pending) return;
+    uint8_t* b = nullptr;
+    if (k == kSlotSource) {
+      b = w.reserve(msg::kEngineSource, 1);
+      if (b) b[0] = static_cast<uint8_t>(s.p.v[0]);
+    } else if (k == kSlotGain) {
+      b = w.reserve(msg::kEngineGain, 4);
+      if (b) msg::putF32(b, s.p.v[0]);
+    } else {
+      b = w.reserve(msg::kEngineTone, 8);
+      if (b) {
+        msg::putF32(b, s.p.v[0]);
+        msg::putF32(b + 4, s.p.v[1]);
+      }
+    }
+    if (!b) return;
+    s.pending = false;
+    ++settingsInBatch_;
+  };
+  addEngine(kSlotSource);
+  addEngine(kSlotGain);
+  addEngine(kSlotTone);
+  for (int i = 1; i < kSynthSlots; ++i) addParam(msg::kSynthParam, synth_[i]);
+  for (int i = 1; i < kFxSlots; ++i) addParam(msg::kFxParam, fx_[i]);
+  return w.size();
+}
+
 void Master::linkLost() {
   peerHello_ = false;
   creditEst_ = 0;
@@ -130,14 +226,11 @@ Master::Result Master::poll(double now) {
     ++stats_.rehandshakes;
   }
 
-  // 2. A new batch once the last one is acked.
-  if (peerHello_ && !versionMismatch_ && batchBytes_ == 0 && streamStartPending_) {
-    MessageWriter bw(batch_);
-    const uint8_t op = msg::kStreamStart;
-    bw.add(msg::kStreamControl, &op, 1);
-    batchBytes_ = bw.size();
-    batchSeq_ = nextRseq(batchSeq_);
-    streamStartPending_ = false;
+  // 2. A new batch once the last one is acked: stream start, then settings.
+  drainSettings();
+  if (peerHello_ && !versionMismatch_ && batchBytes_ == 0) {
+    batchBytes_ = buildBatch(batch_);
+    if (batchBytes_) batchSeq_ = nextRseq(batchSeq_);
   }
 
   // 3. Pack: the batch first, extras, then link.error 1 and/or hello, then
@@ -226,6 +319,8 @@ void Master::handleReply(double now, size_t sentNow) {
   if (batchBytes_ && rh.rack == batchSeq_) {  // acked: the next batch may go
     batchBytes_ = 0;
     ++stats_.batchesAcked;
+    settingsAcked_ += settingsInBatch_;
+    settingsInBatch_ = 0;
   }
 
   MessageReader rd(rp, rh.len);
@@ -247,6 +342,7 @@ void Master::handleReply(double now, size_t sentNow) {
         batchBytes_ = 0;  // a completed handshake restarts the batch count
         batchSeq_ = 0;
         streamStartPending_ = true;  // so the peer plays the stream
+        markAllPending();            // and has every setting again (errors.md: peer reset)
       }
       peerHello_ = true;
     } else if (m.type == msg::kError && m.n >= msg::kErrorSize && m.body[0] == msg::kErrVersion) {
@@ -254,6 +350,15 @@ void Master::handleReply(double now, size_t sentNow) {
         log("peer reports version mismatch (its major %u); link stopped", unsigned(m.body[1]));
       versionMismatch_ = true;
       peerHello_ = false;
+    } else if (m.type == msg::kError && m.n >= msg::kErrorSize && m.body[0] == msg::kErrBusy) {
+      // A queue on the Teensy was full: send that type's latest values again.
+      const uint8_t type = m.body[1];
+      log("peer busy for message 0x%02x, re-sending", unsigned(type));
+      for (Slot& s : synth_) if (type == msg::kSynthParam && s.set) s.pending = true;
+      for (Slot& s : fx_) if (type == msg::kFxParam && s.set) s.pending = true;
+      if (type == msg::kEngineSource && engine_[kSlotSource].set) engine_[kSlotSource].pending = true;
+      if (type == msg::kEngineGain && engine_[kSlotGain].set) engine_[kSlotGain].pending = true;
+      if (type == msg::kEngineTone && engine_[kSlotTone].set) engine_[kSlotTone].pending = true;
     } else if (m.type == msg::kEngineStats && msg::decode(m, peerStats_)) {
       haveStats_ = true;
     } else if (m.type == msg::kLog) {
