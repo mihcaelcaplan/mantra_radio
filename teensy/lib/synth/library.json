@@ -1,0 +1,10 @@
+{
+  "name": "synth",
+  "version": "0.1.0",
+  "description": "mantra radio FM synth: MicroDexed's DX7 engine as plain C++, driven by midi::Event.",
+  "license": "GPL-3.0-or-later",
+  "frameworks": "*",
+  "platforms": "*",
+  "dependencies": { "midi": "*", "engine": "*" },
+  "build": { "flags": ["-O3", "-fwrapv"] }
+}

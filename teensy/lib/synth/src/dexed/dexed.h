@@ -26,7 +26,7 @@
 #ifndef DEXED_H_INCLUDED
 #define DEXED_H_INCLUDED
 
-#include <Arduino.h>
+#include <stdint.h>
 #include "controllers.h"
 #include "dx7note.h"
 #include "lfo.h"
@@ -35,14 +35,8 @@
 #include "EngineMkI.h"
 #include "EngineOpl.h"
 #include "PluginFx.h"
-#include <Audio.h>
 #include "config.h"
 
-extern bool load_sysex(uint8_t bank, uint8_t voice_number);
-extern AudioControlSGTL5000 sgtl5000_1;
-extern float vol;
-extern float vol_right;
-extern float vol_left;
 
 struct ProcessorVoice {
   int16_t midi_note;
@@ -195,17 +189,18 @@ class Dexed
     }; // FM-Piano
 
     int lastKeyDown;
+    uint32_t keyCounter = 0;  // mantra radio: replaces millis() for oldest-voice stealing
 
   protected:
     static const uint8_t MAX_ACTIVE_NOTES = MAX_NOTES;
     uint8_t max_notes = MAX_ACTIVE_NOTES;
     int16_t currentNote;
-    bool sustain;
+    bool sustain = false;  // mantra radio: was uninitialised
     float vuSignal;
-    bool monoMode;
-    bool refreshMode;
-    bool refreshVoice;
-    uint8_t engineType;
+    bool monoMode = false;  // mantra radio: was uninitialised
+    bool refreshMode = false;  // mantra radio: was uninitialised
+    bool refreshVoice = false;  // mantra radio: was uninitialised
+    uint8_t engineType = 0xFF;  // mantra radio: was uninitialised; 0 made setEngineType(MODERN) skip setting the core
     VoiceStatus voiceStatus;
     Lfo lfo;
     FmCore* engineMsfa;

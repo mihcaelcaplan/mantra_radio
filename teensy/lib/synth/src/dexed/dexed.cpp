@@ -37,11 +37,8 @@
 #include <unistd.h>
 #include <limits.h>
 #include "porta.h"
-#ifdef USE_TEENSY_DSP
-#include <Audio.h>
-#endif
-
-extern config_t configuration;
+#include <math.h>
+#include <string.h>
 
 Dexed::Dexed(int rate)
 {
@@ -116,7 +113,10 @@ void Dexed::getSamples(uint16_t n_samples, int16_t* buffer)
 {
   uint16_t i, j;
   uint8_t note;
-  float sumbuf[n_samples];
+  // mantra radio: fixed size (was a VLA). Runs in the audio ISR; bounded stack.
+  if (n_samples > AUDIO_BLOCK_SAMPLES)
+    n_samples = AUDIO_BLOCK_SAMPLES;
+  float sumbuf[AUDIO_BLOCK_SAMPLES];
   float s;
   const double decayFactor = 0.99992;
 
@@ -174,7 +174,7 @@ void Dexed::getSamples(uint16_t n_samples, int16_t* buffer)
   // mild compression
   for (i = 0; i < n_samples; i++)
   {
-    s = abs(sumbuf[i]);
+    s = fabsf(sumbuf[i]);
     if (s > vuSignal)
       vuSignal = s;
     else if (vuSignal > 0.001f)
@@ -183,8 +183,14 @@ void Dexed::getSamples(uint16_t n_samples, int16_t* buffer)
       vuSignal = 0;
   }
 
-  //arm_scale_f32(sumbuf, 0.00015, sumbuf, AUDIO_BLOCK_SAMPLES);
-  arm_float_to_q15(sumbuf, buffer, AUDIO_BLOCK_SAMPLES);
+  // mantra radio: portable float -> Q15 (was arm_float_to_q15), saturating
+  for (i = 0; i < n_samples; i++)
+  {
+    float v = sumbuf[i] * 32768.0f;
+    if (v > 32767.0f) v = 32767.0f;
+    if (v < -32768.0f) v = -32768.0f;
+    buffer[i] = (int16_t)v;
+  }
 }
 
 void Dexed::keydown(int16_t pitch, uint8_t velo) {
@@ -219,7 +225,7 @@ void Dexed::keydown(int16_t pitch, uint8_t velo) {
         voices[i].sustained = sustain;
         voices[i].live = true;
         voices[i].dx7_note->init(data, pitch, velo, pitch, porta, &controllers);
-        voices[i].key_pressed_timer = millis();
+        voices[i].key_pressed_timer = ++keyCounter;
         return;
       }
     }
@@ -229,7 +235,7 @@ void Dexed::keydown(int16_t pitch, uint8_t velo) {
   {
     if (i == max_notes)
     {
-      uint32_t min_timer = 0xffff;
+      uint32_t min_timer = UINT32_MAX;
 
       if (monoMode)
         break;
@@ -261,7 +267,7 @@ void Dexed::keydown(int16_t pitch, uint8_t velo) {
       voices[note].dx7_note->init(data, pitch, velo, srcnote, porta, &controllers);
       if ( data[136] )
         voices[note].dx7_note->oscSync();
-      voices[i].key_pressed_timer = millis();
+      voices[i].key_pressed_timer = ++keyCounter;
       keydown_counter++;
       break;
     }
