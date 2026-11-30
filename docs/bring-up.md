@@ -98,15 +98,22 @@ The ESP32 firmware feeds a 440 Hz tone stub into its hold buffer, as a stand-in 
 
 ## Step 5: synth settings over the bridge
 
-> **Pending, not this round:** `bridge::Master` only sends `stream.control start` today. This step needs a way to send `engine.source`, `synth.param`, `fx.param` and `midi.event` from the ESP32 (a serial command, the web page, or a test pattern). It will be filled in when that lands.
+> **Not runnable yet.** The ESP32 side can send settings: `bridge::Master::set()` queues `synth.param`, `fx.param` and `engine.*` messages and delivers them in reliable batches. But nothing on the ESP32 calls it yet: there is no HTTP endpoint and no firmware caller, by the user's decision. This step needs a small caller added before it can run on the bench. Until then, the host sims exercise the same path (`esp32_sim` against `teensy_sim --bridge`; see [Host simulation](host-simulation.md)).
 
-The plan:
+How it will work, once a caller exists:
+- The caller (an HTTP handler or a test routine, on another task) calls `Master::set()` with a message type and up to four values. Queue full or an invalid setting returns false.
+- `Master` coalesces settings by id (latest value wins), sends them in reliable batches of at most 256 bytes, and re-sends them all after every handshake, so a Teensy reset gets the current sound back.
+
+Checklist, starting from step 4 (tone streaming):
 
 - [ ] **Source switch:** send `engine.source` Synth. The tone stops; Teensy `?` shows `source synth`.
-- [ ] **Notes:** send a few `midi.event` note-ons and note-offs. Notes sound and stop; Teensy `?` counts them under `midi`.
-- [ ] **Settings:** send `synth.param` ADSR and filter, and `fx.param` reverb. Each one is audible, and Teensy `?` shows `busy 0` and `bad msgs 0`.
-- [ ] **Busy:** send 40 settings in one go. Some get Busy (`link.error` 3), the master resends the latest values, and the final sound matches the last values sent.
-- [ ] **Back to stream:** send `stream.control start` again; the tone resumes after the 200 ms buffer, and no old effect tail plays.
+- [ ] **A synth setting:** play notes over USB MIDI, and send `synth.param` filter (for example 1 200 Hz, resonance 0.3). The sound darkens at once. Teensy `?`: `batches` rises by one, `busy 0`, `bad msgs 0`.
+- [ ] **An effect:** send `fx.param` reverb (size 0.7, level 0.4). The reverb is audible. Same `?` checks.
+- [ ] **Engine gain:** send `engine.gain` 0.5. The level drops by about 6 dB.
+- [ ] **Coalescing:** send the filter cutoff 20 times quickly (a knob sweep). The sound ends at the last value sent; `batches` rises by far fewer than 20.
+- [ ] **Busy:** send all 16 synth and fx settings at once, twice. With coalescing and batches of at most 256 bytes (about 10 settings), the Teensy's 32-entry settings queue shouldn't fill, so expect `busy 0`. If `busy` does rise, the ESP32 re-sends the latest value of each id: the final sound still matches the last values sent, and `busy` stops rising.
+- [ ] **Reset recovery:** press the Teensy's program button (or power-cycle it) while settings are applied. After the re-handshake, the ESP32 re-sends every setting, and the sound comes back as it was.
+- [ ] **Back to stream:** send `engine.source` Stream (or `stream.control start`). The tone returns after the 200 ms buffer, and no old effect tail plays.
 
 ## Results
 
@@ -127,6 +134,6 @@ Fill this in at the bench. "Answers" links the open question or hardware unknown
 | 4 | CRC error rate on audio frames | | [CRC on audio](bridge/open-questions.md) |
 | 4 | Underruns over 15 min | | Flow control on hardware |
 | 4 | Volume path used (`+`/`-` codec vs `engine.gain`) | | [Master volume](bridge/open-questions.md) |
-| 5 | Settings and notes applied, Busy behaviour | | Dispatcher on hardware |
+| 5 | Settings applied, coalescing, Busy and re-send after a Teensy reset (once a caller exists) | | Dispatcher and reliable batches on hardware |
 
 Not answered at this bench: the Bluetooth sample rate and A2DP (phase 2), `fx.order`, USB MIDI out, and the telemetry rate (a design choice, not a measurement).
