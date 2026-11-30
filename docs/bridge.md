@@ -36,6 +36,8 @@ The ESP32 starts every transfer; the Teensy raises READY when it has a reply rea
 
 **[Teensy dispatcher and RAM](bridge/teensy-dispatcher.md).** The thread rules for each engine and synth target, the 2.9 ms `loop()` budget, and the RAM cost: about 6 KB static on the Teensy and about 36 KB on the ESP32.
 
+**[Bring-up](bring-up.md).** The bench checklist that answers the hardware questions: wiring, flash order, link test (SPI mode and clock), tone and settings over the bridge, and a results table.
+
 **[Open questions](bridge/open-questions.md).** Drift correction under bursts, the SPI clock, the Teensy SPI slave driver, 48 kHz Bluetooth, `synth.voice` thread safety, fifo flush, and others.
 
 ## Key numbers

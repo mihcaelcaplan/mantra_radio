@@ -35,6 +35,7 @@ make -C shared/bridge test   # bridge core
 ## Docs
 
 - [Host simulation](docs/host-simulation.md): running both boards and the SPI bridge as normal programs on a laptop.
+- [Bring-up](docs/bring-up.md): the bench checklist for the first session with both boards: wiring, flashing, link test, results table.
 - [Bridge](docs/bridge.md): overview of the ESP32 ↔ Teensy link over SPI. The details (transport, framing, messages, reliability, flow control, errors, the Teensy dispatcher) are in [docs/bridge/](docs/bridge/).
 
 ## Libraries
