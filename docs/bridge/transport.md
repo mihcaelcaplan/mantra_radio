@@ -70,7 +70,7 @@ class SlaveTransport {
 
 | Implementation | Master | Slave |
 |---|---|---|
-| **SPI (hardware)** | ESP-IDF `spi_device_polling_transmit`, on a bus initialised with DMA (`SPI_DMA_CH_AUTO`); 1024-byte transfers need it. Waits on the READY GPIO, with a timeout. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
+| **SPI (hardware)** — Teensy side in `teensy/src/spi_slave.*` (not yet run on hardware) | ESP-IDF `spi_device_polling_transmit`, on a bus initialised with DMA (`SPI_DMA_CH_AUTO`); 1024-byte transfers need it. Waits on the READY GPIO, with a timeout. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
 | **Loopback (host, tests)** | `LoopbackLink` owns both ends. `transfer()` swaps buffers in the calling thread: deterministic, no timing. It fails like a timeout if the slave hasn't armed. | Same object. Hooks can corrupt bytes or drop transfers. A dropped transfer reaches the slave as zeros, never as nothing, so `poll()` always has an RX. |
 | **Socket (host, two processes)** | Unix domain socket. Write 1024 bytes, read 1024 bytes back. | Answers each 1024-byte read with the armed reply. READY is a 1-byte token (`0x52`) sent by `arm()`. The same contract applies, including the backstop. The lockstep keeps the one-transfer lag of real SPI. Code: `shared/bridge/host/socket_transport.*` (`SocketMaster`, `SocketSlave`). |
 
@@ -90,3 +90,9 @@ class SlaveTransport {
 - **Why `SPI1` (LPSPI3):** the audio shield's SD slot already sits on `SPI` pins 10–13.
 - **Pin mux:** MISO1 = 1 and CS1 = 0 are the alternate pins (the defaults are 39 and 38), so the mux has to be set. Pins 0 and 1 are also `Serial1` RX/TX. That's fine while `Serial1` is unused.
 - **Voltage:** both boards run at 3.3 V, so no level shifting is needed.
+
+### SPI mode
+
+SPI mode: 0 (CPOL 0, CPHA 0) for now, set in `teensy/src/spi_slave.h` (`kCpol`/`kCpha`) and in the ESP32 master's `spi_device_interface_config_t.mode`. Both ends must always match.
+
+Bench question: an LPSPI slave with CPHA 0 must have its first MISO bit on the line before the first SCK edge, and some slaves only manage that cleanly at the start of a CS window, with 1024 bytes per CS. If the first byte of replies comes back shifted, or the CRC fails on every reply, try mode 1 on both sides. See [Open questions](open-questions.md).

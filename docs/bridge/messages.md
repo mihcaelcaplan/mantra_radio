@@ -4,6 +4,8 @@ The full message catalogue: types, directions, classes, body layouts and what ea
 
 ## Catalogue
 
+The type ids and body codecs are in code in [`shared/bridge/src/bridge/protocol.h`](../../shared/bridge/src/bridge/protocol.h) (`bridge::msg`).
+
 Direction: M = ESP32 → Teensy, S = Teensy → ESP32. Class R = reliable (part of a batch, see [Reliable delivery](reliability.md)), U = unreliable (latest wins or loss is acceptable).
 
 | Type | Name | Dir | Class | Body | Maps to |
@@ -12,17 +14,19 @@ Direction: M = ESP32 → Teensy, S = Teensy → ESP32. Class R = reliable (part 
 | `0x02` | `link.error` | M, S | R (code 1: U) | `u8 code, u8 detail, u16 rseq` (4 B) | See error codes below. Code 1 (version mismatch) is sent outside batches, before or instead of a handshake. |
 | `0x03` | `link.log` | S | U | UTF-8 text, max 200 bytes | Teensy diagnostics, for the ESP32's web UI. |
 | `0x10` | `audio.frames` | M | U | `u16 count, u16 reserved, s16 L/R × count` | `engine.fifo().push(frames, count)`. 44.1 kHz stereo. Max **249** frames (4 + 4 + 996 = 1004 bytes). Never retransmitted. |
-| `0x11` | `stream.control` | M | R | `u8 op` (0 start, 1 stop, 2 flush) | Start: the dispatcher saves the current source, then `setSource(Stream)`. Stop: it restores the saved source; `Engine` keeps no previous source itself. Flush empties the fifo, for track skip or pause; it needs a fifo `clear()` (see [Open questions](open-questions.md)). |
-| `0x20` | `midi.event` | M | R | `u8 count`, 3 reserved bytes, then `count` × `{u8 type, u8 channel, u8 data1, u8 data2}` | One `midi::Event` each, with `source = Source::Bridge`, then `synth.post(e)`. `type` is the `midi::Type` status nibble (0x80..0xE0), `channel` 0..15. Max 249 events (4 + 4 + 996 = 1004 bytes). All or nothing (see Busy). |
+| `0x11` | `stream.control` | M | R | `u8 op` (0 start, 1 stop, 2 flush) | Start: the dispatcher saves the current source, then `setSource(Stream)`. Stop: it restores the saved source; `Engine` keeps no previous source itself. Flush empties the fifo, for track skip or pause: `Engine::flush()`, done by the audio context at its next block (see [Open questions](open-questions.md#closed) for a known issue). |
+| `0x20` | `midi.event` | M | R | `u8 count`, 3 reserved bytes, then `count` × `{u8 type, u8 channel, u8 data1, u8 data2}` | One `midi::Event` each, with `source = Source::Bridge`, then `synth.post(e)`. `type` is the `midi::Type` status nibble (0x80..0xE0), `channel` 0..15. Max 249 events (4 + 4 + 996 = 1004 bytes). All or nothing (see Busy). While the engine's source isn't Synth, `SynthSource::idle()` drops note-ons (note-offs and controllers still apply), so notes sent then don't sound when the source switches back. |
 | `0x30` | `engine.source` | M | R | `u8 source`: **0 Silence, 1 Tone, 2 Synth, 3 Stream**. 4 or more gets `link.error` 2. | `Engine::setSource()`. The wire values are fixed here, independent of the C++ enum order. |
 | `0x31` | `engine.gain` | M | R | `f32 gain` 0..1 | `Engine::setGain()`. |
 | `0x32` | `engine.tone` | M | R | `f32 hz, f32 amplitude` | `setToneFrequency()`, `setToneAmplitude()`. Bring-up only. |
 | `0x40` | `synth.param` | M | R | `u8 id, u8 reserved[3], f32 v[4]` (20 B) | One `SynthSource` setter, ids below. |
-| `0x41` | `synth.voice` | M | R | `u8 format, u8 reserved[3], data` | Format 0: 155-byte VCED (`FmSynth::loadVoice`). Format 1: 128-byte packed bulk-dump entry (`loadPackedVoice`). Audio context only today; see [Open questions](open-questions.md). |
+| `0x41` | `synth.voice` | M | R | `u8 format, u8 reserved[3], data` | Format 0: 155-byte VCED (`FmSynth::loadVoice`). Format 1: 128-byte packed bulk-dump entry (`loadPackedVoice`). Goes through `SynthSource::postVoice()`, a one-voice mailbox applied at the next block; Busy (`link.error` 3) while the previous voice is still pending. |
 | `0x50` | `fx.param` | M | R | `u8 id, u8 reserved[3], f32 v[4]` (20 B) | One `SynthSource` effect setter, ids below. |
 | `0x60` | `engine.stats` | S | U | see below (24 B) | `Engine::stats()`, `fifo().size()`, `buffering()`. Every 100 ms, and in the reply after `status.request`. |
 | `0x61` | `synth.status` | S | U | `u8 notes_playing, u8 effects_ok, u8 reserved[2], u32 midi_dropped, u32 settings_dropped` (12 B) | `FmSynth::notesPlaying()`, `SynthSource::effectsOk()` (0 = the effect buffers failed to allocate, so `fx.param` does nothing), `queue().dropped()`, `settings().dropped()`, full 32-bit. Sent with `engine.stats`. |
 | `0x62` | `status.request` | M | U | empty | Ask for `engine.stats` + `synth.status` now. |
+
+**Reserved: `0x70`–`0x7F`, host sims only, never on the real link.** `0x70` is `sim.clock` (M, U): 8 bytes, u64 samples at 44.1 kHz, little-endian, the master's virtual time, so the peer's simulated I2S clock follows it (`esp32_sim --virtual`).
 
 ## `synth.param` and `fx.param` ids
 

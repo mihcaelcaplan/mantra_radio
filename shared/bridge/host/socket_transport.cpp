@@ -41,7 +41,8 @@ bool setNonBlocking(int fd) {
 bool makeAddr(const char* path, sockaddr_un& a) {
   std::memset(&a, 0, sizeof(a));
   a.sun_family = AF_UNIX;
-  if (std::strlen(path) >= sizeof(a.sun_path)) return false;
+  const size_t n = std::strlen(path);
+  if (n > kMaxSocketPath || n >= sizeof(a.sun_path)) return false;
   std::strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
   return true;
 }

@@ -2,6 +2,8 @@
 
 Where bridge messages enter the Teensy firmware, which thread rules apply to each target, and what the bridge costs in RAM on both boards. Part of the [bridge spec](../bridge.md). The pins are in [Transport](transport.md#pins).
 
+Implemented in [`teensy/lib/bridge_slave`](../../teensy/lib/bridge_slave/README.md) (`BridgeSlave`, shared by the board and `teensy_sim --bridge`) and `teensy/src/spi_slave.*` (the LPSPI3 slave transport, not yet run on hardware).
+
 ## Context
 
 The bridge dispatcher runs in `loop()`, never in an interrupt:
@@ -15,7 +17,7 @@ That makes the bridge the single producer for `Engine::fifo()`, the `SynthSource
 | Target | How the dispatcher calls it |
 |---|---|
 | `Engine::fifo().push()` | directly: lock-free SPSC, the audio ISR is the consumer |
-| `SynthSource::post()`, `set*()` | directly: main-loop safe queues |
+| `SynthSource::post()`, `set*()`, `postVoice()` | directly: main-loop safe queues and a one-voice mailbox. While another source plays, the engine calls `SynthSource::idle()` each block, so they keep draining instead of backing up into Busy. |
 | `Engine::setSource()`, `setGain()`, `setToneFrequency()`, `setToneAmplitude()` | inside `AudioNoInterrupts()` / `AudioInterrupts()`. These are plain fields the audio ISR reads, so they're main-loop only. |
 | `Engine::stats()`, `fifo().size()`, `buffering()` | read inside `AudioNoInterrupts()`, as `printStats()` in `main.cpp` does |
 
@@ -42,4 +44,4 @@ About 6 KB, all static and none of it heap. Nothing grows at run time.
 
 ## RAM, ESP32
 
-About 20 KB of internal RAM. That's the 16 KB audio hold buffer, TX and RX transfer buffers (2 KB, DMA-capable), and the outgoing reliable batch plus pending coalesced settings (2 KB). The Bluetooth stack's own buffers are outside the bridge.
+About 36 KB of internal RAM. That's the 32 KB audio hold buffer, TX and RX transfer buffers (2 KB, DMA-capable), and the outgoing reliable batch plus pending coalesced settings (2 KB). The Bluetooth stack's own buffers are outside the bridge.

@@ -17,7 +17,10 @@
 // The Transport contract (src/bridge/transport.h) holds here too: every
 // complete 1024-byte master frame is returned by poll(), garbled or not,
 // and poll() re-sends the READY token with the last reply if no transfer
-// came for kRearmBackstopMs after the last one (the backstop).
+// came for kRearmBackstopMs after the last one (the backstop). Unlike SPI,
+// where it only covers a transfer the hardware missed, here it also fires
+// when the dispatcher is merely slow to arm; harmless on a host (rseq
+// dedupe, and the master ignores the stale reply's credit).
 //
 // Master errors: a timeout waiting for READY returns false and leaves the
 // stream in sync. A failure mid-transfer (peer gone, reply never came)
@@ -32,6 +35,9 @@
 namespace bridge {
 
 constexpr uint8_t kReadyToken = 0x52;
+// Longest socket path that fits sockaddr_un on every host we build on
+// (macOS: 104 bytes with the NUL). Keep default paths short, e.g. /tmp/x.sock.
+constexpr size_t kMaxSocketPath = 103;
 
 class SocketMaster : public MasterTransport {
  public:

@@ -45,4 +45,5 @@ make -C shared/bridge test   # bridge core
 | [teensy/lib/synth](teensy/lib/synth/README.md) | MicroDexed DX7 FM synth as plain C++, with sound settings and effects |
 | [teensy/lib/fx](teensy/lib/fx/README.md) | Chorus, delay and reverb on float blocks, used by the synth |
 | [teensy/lib/midi](teensy/lib/midi/README.md) | MIDI events, byte-stream parser, lock-free event queue |
+| [teensy/lib/bridge_slave](teensy/lib/bridge_slave/README.md) | The Teensy side of the bridge: decodes frames, applies them to the engine and synth, builds replies |
 | [shared/bridge](shared/bridge/README.md) | Bridge framing, CRC, packing, stream parser, transports |

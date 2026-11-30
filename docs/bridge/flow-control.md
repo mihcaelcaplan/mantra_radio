@@ -35,9 +35,9 @@ The master runs a transfer:
 
 A2DP delivers audio in bursts. An SBC packet is about 20 ms (880 frames), and gaps of 50–100 ms are normal. The Teensy fifo is the jitter buffer: there are 7 564 frames (171 ms) between `kTargetFill` and `kFifoFrames` (see the [engine](../../teensy/lib/engine/README.md)).
 
-1. **Forward bursts as they arrive.** The ESP32 keeps a **hold buffer of 16 KB (4 096 frames, 93 ms)**, enough for one burst after a long gap. While it holds audio and credit allows, it sends `audio.frames` of up to 249 frames per transfer, back to back. A burst of 880 frames goes over in 4 transfers, about 3.3 ms.
+1. **Forward bursts as they arrive.** The ESP32 keeps a **hold buffer of 32 KB (8 192 frames, 186 ms)**, enough for one burst after a long gap. (It was 16 KB, 93 ms, at first; bursts of 100 ms or more overflowed that in the host sim.) While it holds audio and credit allows, it sends `audio.frames` of up to 249 frames per transfer, back to back. A burst of 880 frames goes over in 4 transfers, about 3.3 ms.
 2. **Never fill ahead of the source.** The ESP32 only forwards what Bluetooth has delivered. It doesn't pre-fill the Teensy's fifo, so the fifo level follows the phone's clock against the I2S clock, which is what drift correction needs to see.
-3. **Credit guards against overflow.** Every slave frame reports `credit` = `kFifoFrames − fifo.size()`. The value is up to two transfers old, so the master subtracts the frames it has sent since. It never sends more frames than that estimate.
+3. **Credit guards against overflow.** Every slave frame reports `credit` = `kFifoFrames − fifo.size()`. The value is up to two transfers old, so the master subtracts the frames it has sent since. It never sends more frames than that estimate. Ignore credit from a reply whose `seq` equals the previous reply's: it's a backstop re-send and its credit is stale.
 4. **On overflow, drop the oldest audio.** If the hold buffer is full, for example because the Teensy stalled, the ESP32 drops the oldest audio it holds. A2DP can't be paused. On the Teensy, `push()` drops whatever doesn't fit, as a safety net.
 5. **Starting and track changes.** On start and after a flush, the engine buffers up to `kTargetFill` before playing. That's 200 ms of latency, already part of the engine design.
 

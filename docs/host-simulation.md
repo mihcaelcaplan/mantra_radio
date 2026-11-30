@@ -4,7 +4,8 @@ Plan: run both firmwares, and the SPI bridge between them, as normal programs on
 
 - **Today:** the Teensy side runs on host. `make -C teensy/host test` runs the engine, effects and synth tests; `teensy_sim` plays the engine through ffplay (see "Running the Teensy sim"). The bridge core has its own tests: `make -C shared/bridge test`.
 - **ESP32 on host:** `esp32/host` has `esp32_sim` (the bridge master, with WAV or sine audio arriving smoothly or in bursts) and `dummy_peer` (a stand-in Teensy running the real engine), connected by the bridge's socket transport. `make -C esp32/host check` runs both; `make -C esp32/host run BURST=60` shows bursty arrival.
-- **Next:** `teensy_sim --bridge`, so the real Teensy build replaces `dummy_peer`.
+- **Both sides on host:** `teensy_sim --bridge` runs the real Teensy dispatcher, so `esp32_sim` can talk to it instead of `dummy_peer` (see "ESP32 sim against teensy_sim" below).
+- **Next:** the real SPI link on the bench.
 - **Where to go next:** the [bridge overview](bridge.md) for the link itself, and [bridge transport](bridge/transport.md) for the `Transport` interfaces and the loopback and socket implementations.
 
 ## Why
@@ -57,6 +58,8 @@ teensy/host/build/teensy_sim --in song.wav --ppm 200 \
 | Option        | Meaning                                                          |
 |---------------|------------------------------------------------------------------|
 | `--in FILE`   | Stream source: WAV or raw PCM (s16le, stereo, 44.1 kHz) stands in for the bridge |
+| `--bridge PATH` | Be the Teensy end of the bridge on a Unix socket, running the real dispatcher (`teensy/lib/bridge_slave`). The ESP32 sim then drives source, audio and MIDI. Not with `--in` or `--fast`. |
+| `--source NAME` | Starting source with `--bridge`: `synth` (default), `stream`, `tone` or `silence`. The ESP32 can change it. |
 | `--ppm N`     | Run the producer clock N ppm fast (or slow, if negative)        |
 | `--tone HZ`   | Tone frequency when there's no `--in` (default 440)             |
 | `--volume V`  | Stub codec volume, 0..1 (default 0.5)                           |
@@ -64,6 +67,21 @@ teensy/host/build/teensy_sim --in song.wav --ppm 200 \
 | `--fast`      | Don't pace output in real time, for tests and recordings        |
 
 Stats print to stderr at exit: underruns, frames dropped or repeated for drift, and frames the fifo couldn't fit.
+
+## ESP32 sim against teensy_sim
+
+The two firmwares' host builds, talking the bridge protocol over a Unix socket. Start the Teensy end first; it listens, and `esp32_sim` connects:
+
+```sh
+make -C teensy/host && make -C esp32/host
+teensy/host/build/teensy_sim --bridge /tmp/mr.sock --source stream \
+  | ffplay -f s16le -ar 44100 -ch_layout stereo -nodisp - &
+esp32/host/build/esp32_sim --sock /tmp/mr.sock --burst 60 --seconds 10
+```
+
+- `--source stream` stands in for `stream.control start` until `esp32_sim` sends it.
+- `esp32_sim` prints per-second telemetry from the Teensy's `engine.stats` (fifo fill, underruns, drift corrections). `teensy_sim` prints the dispatcher's counters at exit: transfers, bad and lost frames, handshakes, batches, audio pushed, Busy.
+- Both run in real time. For a result that doesn't depend on machine load, use `make -C esp32/host check`, which runs `esp32_sim` against `dummy_peer` on virtual time.
 
 ## Rules
 

@@ -26,11 +26,11 @@ The ESP32 starts every transfer; the Teensy raises READY when it has a reply rea
 
 **[Reliable delivery](bridge/reliability.md).** R messages travel in stop-and-wait batches numbered by `rseq` and acked by a cumulative `rack`, so nothing is lost or applied twice. Packing rule: the pending batch goes in first, and audio fills the rest.
 
-**[Flow control](bridge/flow-control.md).** Audio needs 176.4 KB/s. The bus carries up to 6.8× that, which lets the ESP32 forward Bluetooth bursts from a 93 ms hold buffer, back to back. The Teensy fifo is the jitter buffer. `credit` keeps the ESP32 from overflowing it.
+**[Flow control](bridge/flow-control.md).** Audio needs 176.4 KB/s. The bus carries up to 6.8× that, which lets the ESP32 forward Bluetooth bursts from a 186 ms hold buffer, back to back. The Teensy fifo is the jitter buffer. `credit` keeps the ESP32 from overflowing it.
 
 **[Errors](bridge/errors.md).** Bad frames are discarded and counted. Lost audio is never resent, and drift correction absorbs it. Lost control is resent by reliable delivery. A `link.hello` handshake checks versions and restarts the batch counters after a reset.
 
-**[Teensy dispatcher and RAM](bridge/teensy-dispatcher.md).** The thread rules for each engine and synth target, the 2.9 ms `loop()` budget, and the RAM cost: about 6 KB static on the Teensy and about 20 KB on the ESP32.
+**[Teensy dispatcher and RAM](bridge/teensy-dispatcher.md).** The thread rules for each engine and synth target, the 2.9 ms `loop()` budget, and the RAM cost: about 6 KB static on the Teensy and about 36 KB on the ESP32.
 
 **[Open questions](bridge/open-questions.md).** Drift correction under bursts, the SPI clock, the Teensy SPI slave driver, 48 kHz Bluetooth, `synth.voice` thread safety, fifo flush, and others.
 
@@ -44,7 +44,7 @@ The ESP32 starts every transfer; the Teensy raises READY when it has a reply rea
 | SPI clock | 10 MHz (a guess; measure on the bench). 0.82 ms per transfer |
 | Audio | 44.1 kHz stereo int16, 176.4 KB/s. 28% of the bus at one block per transfer; up to 6.8× real time when catching up |
 | Batch round trip | about 2 transfers, about 2 ms |
-| ESP32 hold buffer | 16 KB (4 096 frames, 93 ms) |
+| ESP32 hold buffer | 32 KB (8 192 frames, 186 ms) |
 | Teensy fifo | 16 384 frames (371 ms), 200 ms target fill |
 | READY backstop | 20 ms (`kRearmBackstopMs`) |
-| RAM | Teensy about 6 KB static (2 KB of it RAM2). ESP32 about 20 KB |
+| RAM | Teensy about 6 KB static (2 KB of it RAM2). ESP32 about 36 KB |

@@ -40,6 +40,7 @@ if (master.transfer(tx, rx, 50) && bridge::decode(rx, sizeof(rx), rh, p) == brid
 | `src/bridge/crc32.*` | CRC-32/ISO-HDLC with a compile-time table (RAM1 on Teensy 4.x, where `.rodata` lives in DTCM) |
 | `src/bridge/frame.*` | 16-byte header, `encode`/`decode` (in place supported), `encodeTransfer` (pads to 1024), LE helpers, `nextRseq` |
 | `src/bridge/message.*` | `MessageWriter`/`MessageReader`: the type/n/body container with 4-byte padding |
+| `src/bridge/protocol.h` | Message types, wire ids and body codecs (`bridge::msg`): hello, error, stream, MIDI, params, stats, status, and the host-only `sim.clock` (0x70) |
 | `src/bridge/packer.*` | `FramePacker`: the batch must go first and may not hold audio, then `audio.frames` fills the rest |
 | `src/bridge/stream_parser.*` | Finds frames in a byte stream and resyncs after a bad CRC |
 | `src/bridge/transport.h` | `MasterTransport` / `SlaveTransport` and the transport contract |
@@ -48,7 +49,7 @@ if (master.transfer(tx, rx, 50) && bridge::decode(rx, sizeof(rx), rh, p) == brid
 
 ### Not built yet
 
-Message bodies (other than `audio.frames`), the reliable-batch state machine, the Teensy dispatcher, and the SPI transports. The ESP32 host sim keeps temporary body codecs for `link.hello` and `engine.stats` in `esp32/host/sim_proto.h`; they move here when the shared ones exist.
+A shared reliable-batch state machine (the Teensy dispatcher in `teensy/lib/bridge_slave` and `esp32/host/esp32_sim` each have their own for now), and the ESP32 SPI master.
 
 ### Use
 
