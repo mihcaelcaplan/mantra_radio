@@ -84,7 +84,7 @@ The effect buffers and what to do if RAM gets tight are in [fx](../fx/README.md)
 | `octaves` | 1..4: the pattern repeats this many octaves up |
 | `gate` | 0.05..1: the share of a step each note sounds |
 
-Turning it on or off releases whatever is sounding, so keys held across the switch need pressing again. CC 123 (all notes off) clears it. The bridge has no message for it yet.
+Turning it on or off releases whatever is sounding, so keys held across the switch need pressing again. CC 123 (all notes off) clears it. Over the bridge it is `synth.param` 12 (`setArp`) and 13 (`setArpLatch`).
 
 ### MIDI CCs
 
