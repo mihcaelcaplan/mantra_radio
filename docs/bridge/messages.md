@@ -47,6 +47,8 @@ These ids are stable wire values, not the `SynthSource::Setting::Kind` enum, so 
 | synth | 9 | `setTune` | semitones |
 | synth | 10 | `setAlgorithm` | 1..32, −1 = the voice's own |
 | synth | 11 | `setFeedback` | 0..7, −1 = the voice's own |
+| synth | 12 | `setArp` | mode (−1 = off, 0 up, 1 down, 2 up-down, 3 random, 4 as played), step in 16th notes (0.5 = 32nds, 4/3 = 8th triplets), octaves 1..4, gate 0.05..1. Since minor version 1. |
+| synth | 13 | `setArpLatch` | 0 or 1. Since minor version 1. |
 | fx | 1 | `setChorus` | rate Hz, depth 0..1 |
 | fx | 2 | `setDelay` | seconds ≤ 1.5, feedback 0..0.95, level 0..1 |
 | fx | 3 | `setDelaySync` | left 16ths, right 16ths, feedback 0..0.95, level 0..1 |

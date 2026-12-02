@@ -16,10 +16,21 @@ int16_t toQ15(float v) {
 void SynthSource::apply(const midi::Event& e) {
   if (channel_ != kOmni && e.channel != channel_) return;
   switch (e.type) {
-    case midi::Type::NoteOn:          synth_.noteOn(e.data1, e.data2); break;
-    case midi::Type::NoteOff:         synth_.noteOff(e.data1); break;
+    case midi::Type::NoteOn:
+      if (arpOn_) arp_.noteOn(e.data1, e.data2);
+      else synth_.noteOn(e.data1, e.data2);
+      break;
+    case midi::Type::NoteOff:
+      if (arpOn_) arp_.noteOff(e.data1);
+      else synth_.noteOff(e.data1);
+      break;
     case midi::Type::ControlChange:
       switch (e.data1) {
+        case 120:  // all sound off
+        case 123:  // all notes off: the arpeggiator's too
+          arp_.clear([this](uint8_t n, uint8_t v) { synth_.noteOn(n, v); });
+          synth_.controlChange(e.data1, e.data2);
+          break;
         case 91: reverb_.set(reverb_.size(), e.data2 / 127.0f); break;
         case 93: chorus_.set(chorus_.rate(), e.data2 / 127.0f); break;
         case 94: delay_.set(delay_.seconds(0), delay_.seconds(1), delay_.feedback(), e.data2 / 127.0f); break;
@@ -63,6 +74,17 @@ void SynthSource::apply(const Setting& s) {
       syncDelay();
       break;
     case K::Reverb:     reverb_.set(v[0], v[1]); break;
+    case K::Arp: {
+      const bool on = v[0] >= 0.0f;
+      if (on != arpOn_) {  // notes held under the old routing would hang
+        arp_.clear([this](uint8_t n, uint8_t vel) { synth_.noteOn(n, vel); });
+        synth_.allNotesOff();
+        arpOn_ = on;
+      }
+      if (on) arp_.configure(static_cast<Arpeggiator::Mode>(static_cast<int>(v[0])), v[1], static_cast<int>(v[2]), v[3]);
+      break;
+    }
+    case K::ArpLatch:   arp_.setLatch(v[0] != 0.0f); break;
   }
 }
 
@@ -112,6 +134,8 @@ void SynthSource::render(int16_t* left, int16_t* right) {
   while (settings_.pop(s)) apply(s);
   midi::Event e;
   while (queue_.pop(e)) apply(e);
+  if (arpOn_)  // velocity 0 is note off, as FmSynth::noteOn takes it
+    arp_.advance(kBlock, bpm_, sampleRate_, [this](uint8_t n, uint8_t v) { synth_.noteOn(n, v); });
   synth_.render(left, kBlock);
   if (!chorus_.active() && !delay_.active() && !reverb_.active()) {
     std::memcpy(right, left, kBlock * sizeof(int16_t));

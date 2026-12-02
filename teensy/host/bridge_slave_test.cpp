@@ -340,6 +340,33 @@ void testMidi() {
   CHECK(rig.synth.queue().size() == 0);
 }
 
+// synth.param 12/13: the arpeggiator, played by bridge MIDI.
+void testArp() {
+  static Rig rig;
+  rig.slave.begin();
+  rig.handshake();
+  rig.engine.setSource(Engine::Source::Synth);
+  Payload p;
+  p.param(msg::kSynthParam, msg::kSynthArp, msg::kArpUp, 1, 2, 0.5f)
+      .param(msg::kSynthParam, msg::kSynthArpLatch, 1)
+      .param(msg::kSynthParam, msg::kSynthArp, 7, 1, 1, 0.5f);  // no mode 7
+  rig.batch(p.data(), p.size());
+  CHECK(rig.synth.settings().size() == 2);
+  CHECK(rig.slave.stats().badMessages == 1);
+  rig.empty();
+  Payload n;
+  n.midi({midi::Event::noteOn(0, 60, 100), midi::Event::noteOn(0, 64, 100), midi::Event::noteOff(0, 60),
+          midi::Event::noteOff(0, 64)});
+  rig.batch(n.data(), n.size());
+  rig.render(200);  // ~0.6 s: latched, still stepping
+  CHECK(rig.synth.synth().notesPlaying() >= 1);
+  Payload off;
+  off.param(msg::kSynthParam, msg::kSynthArp, -1);
+  rig.batch(off.data(), off.size());
+  rig.render(1500);  // ~4.4 s: released and faded
+  CHECK(rig.synth.synth().notesPlaying() == 0);
+}
+
 void testStreamControl() {
   static Rig rig;
   rig.slave.begin();
@@ -542,6 +569,7 @@ int main() {
   testReliableBatches();
   testSettingsAndErrors();
   testMidi();
+  testArp();
   testStreamControl();
   testTelemetry();
   testBadFramesAndVersion();

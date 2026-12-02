@@ -1,6 +1,6 @@
 # midi
 
-MIDI messaging for the Teensy as plain C++, header only: an event type, a byte-stream parser, and a lock-free queue that carries events from the main loop to the audio interrupt.
+MIDI messaging for the Teensy as plain C++, header only: an event type, a byte-stream parser, a lock-free queue that carries events from the main loop to the audio interrupt, and an arpeggiator.
 
 ## How it fits
 
@@ -12,7 +12,7 @@ MIDI messaging for the Teensy as plain C++, header only: an event type, a byte-s
 
 `SynthSource` in [lib/synth](../synth/README.md) owns the queues: one for MIDI events, one for its sound settings (an `EventQueue` of `Setting`). The bridge carries structured 4-byte events, not raw bytes, so it builds `Event`s directly; see the [bridge messages](../../../docs/bridge.md).
 
-Files: `src/midi_event.h` (`midi::Event`), `src/midi_parser.h` (`midi::Parser`), `src/event_queue.h` (`midi::EventQueue<N, T>`).
+Files: `src/midi_event.h` (`midi::Event`), `src/midi_parser.h` (`midi::Parser`), `src/event_queue.h` (`midi::EventQueue<N, T>`), `src/arpeggiator.h` (`Arpeggiator`).
 
 ## Quick usage
 
@@ -67,6 +67,10 @@ It handles running status. It skips SysEx and system common messages. Real-time 
 | `pop(T&)` | Consumer | False if empty. |
 | `size()` | Either | Items waiting. |
 | `dropped()` | Either | Items lost to a full queue. |
+
+### Arpeggiator
+
+Runs in the audio context: `SynthSource` feeds it notes and calls `advance(frames, bpm, sampleRate, emit)` once per block; `emit(note, velocity)` gets each note on, and `emit(note, 0)` each note off. No allocation; up to 16 held notes. See the header for the pattern rules, and [lib/synth](../synth/README.md) for `setArp()`. Tested in `host/arp_test.cpp`.
 
 ### Threading and ISR rules
 

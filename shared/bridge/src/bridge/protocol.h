@@ -46,7 +46,7 @@ inline bool isReliable(uint8_t type) {
   }
 }
 
-constexpr uint16_t kVersionMinor = 0;
+constexpr uint16_t kVersionMinor = 1;  // 1: synth.param 12 and 13 (arpeggiator)
 
 // ---- sim.clock (8 bytes, host only): the master's virtual time in samples
 // at 44.1 kHz. A peer running on virtual time renders up to it before
@@ -253,8 +253,10 @@ inline bool decode(const Message& m, Param& p) {
 enum SynthParamId : uint8_t {
   kSynthAdsr = 1, kSynthClearAdsr = 2, kSynthFilter = 3, kSynthBrightness = 4, kSynthVibrato = 5,
   kSynthTremolo = 6, kSynthGlide = 7, kSynthMono = 8, kSynthTune = 9, kSynthAlgorithm = 10,
-  kSynthFeedback = 11,
+  kSynthFeedback = 11, kSynthArp = 12, kSynthArpLatch = 13,
 };
+// kSynthArp v[0]: arpeggiator mode, -1 = off.
+enum ArpModeWire : uint8_t { kArpUp = 0, kArpDown = 1, kArpUpDown = 2, kArpRandom = 3, kArpPlayed = 4 };
 enum FxParamId : uint8_t { kFxChorus = 1, kFxDelay = 2, kFxDelaySync = 3, kFxTempo = 4, kFxReverb = 5 };
 
 // ---- synth.voice: u8 format, 3 reserved, data

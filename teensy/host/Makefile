@@ -2,6 +2,7 @@
 #   make          build build/teensy_sim
 #   make test     build and run the engine, effects, synth and bridge tests
 #   make run      play a 440 Hz tone through ffplay
+#   make live     play the synth from the Mac's keyboard / MIDI (macOS only)
 
 CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra
@@ -37,11 +38,21 @@ all: build/teensy_sim
 build/teensy_sim: main.cpp $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) $(BRIDGE_SRC) $(BRIDGE_HDR) $(SLAVE_SRC) $(SLAVE_HDR) $(BRIDGE)/host/socket_transport.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) $(BRIDGE_FLAGS) -o $@ main.cpp $(ENGINE_SRC) $(SYNTH_SRC) $(BRIDGE_SRC) $(SLAVE_SRC) $(BRIDGE)/host/socket_transport.cpp
 
+# macOS only: CoreAudio out; the synth window (synth_window.mm) and CoreMIDI
+# in, or with --bridge the real dispatcher on a socket. Not in `all`.
+build/teensy_live: live.mm synth_window.mm synth_window.h $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) $(BRIDGE_SRC) $(BRIDGE_HDR) $(SLAVE_SRC) $(SLAVE_HDR) $(BRIDGE)/host/socket_transport.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) $(BRIDGE_FLAGS) -fobjc-arc -o $@ live.mm synth_window.mm \
+	  $(ENGINE_SRC) $(SYNTH_SRC) $(BRIDGE_SRC) $(SLAVE_SRC) $(BRIDGE)/host/socket_transport.cpp \
+	  -framework Cocoa -framework AudioToolbox -framework CoreMIDI
+
 build/engine_test: engine_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsanitize=address,undefined -o $@ engine_test.cpp $(ENGINE_SRC)
 
 build/synth_test: synth_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) -fsanitize=address,undefined -o $@ synth_test.cpp $(ENGINE_SRC) $(SYNTH_SRC)
+
+build/arp_test: arp_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) -fsanitize=address,undefined -o $@ arp_test.cpp $(ENGINE_SRC) $(SYNTH_SRC)
 
 build/fx_test: fx_test.cpp $(wildcard $(FX)/*) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(FX) -fsanitize=address,undefined -o $@ fx_test.cpp $(FX)/effects.cpp
@@ -49,14 +60,18 @@ build/fx_test: fx_test.cpp $(wildcard $(FX)/*) | build
 build/bridge_slave_test: bridge_slave_test.cpp $(ENGINE_SRC) $(ENGINE_HDR) $(SYNTH_SRC) $(SYNTH_HDR) $(BRIDGE_SRC) $(BRIDGE_HDR) $(SLAVE_SRC) $(SLAVE_HDR) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SYNTH_FLAGS) $(BRIDGE_FLAGS) -fsanitize=address,undefined -o $@ bridge_slave_test.cpp $(ENGINE_SRC) $(SYNTH_SRC) $(BRIDGE_SRC) $(SLAVE_SRC)
 
-test: build/engine_test build/synth_test build/fx_test build/bridge_slave_test
+test: build/engine_test build/synth_test build/fx_test build/arp_test build/bridge_slave_test
 	./build/engine_test
 	./build/fx_test
 	./build/synth_test
+	./build/arp_test
 	./build/bridge_slave_test
 
 run: build/teensy_sim
 	./build/teensy_sim | ffplay -loglevel error -f s16le -ar 44100 -ch_layout stereo -nodisp -
+
+live: build/teensy_live
+	./build/teensy_live
 
 build:
 	mkdir -p build
@@ -64,4 +79,4 @@ build:
 clean:
 	rm -rf build
 
-.PHONY: all test run clean
+.PHONY: all test run live clean

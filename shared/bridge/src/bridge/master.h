@@ -20,6 +20,16 @@
 // id (latest value wins), sent in reliable batches of at most 256 bytes, and
 // all re-sent after every handshake (errors.md: peer reset).
 //
+// MIDI (midi.event) is queued with sendMidi() and goes into the same
+// batches after the settings, in order, never coalesced. Notes queued while
+// the link is down are dropped (late notes are worse than missing ones),
+// and so are notes lost to a peer reset; on Busy only the note-offs are
+// re-sent (messages.md).
+//
+// New settings or MIDI go out on the next poll(), and transfers run back to
+// back until their batch is acked (flow-control.md, Polling), so a note
+// reaches the Teensy within a transfer or two instead of the 10 ms idle step.
+//
 // Config::linkTest switches to bench bring-up: every poll() runs a transfer
 // carrying only a full-width link.test (no hello, no audio), and checks the
 // slave's link.test and link.test_report coming back (protocol.h).
@@ -74,6 +84,12 @@ class Master {
     msg::Param p;
   };
 
+  // One MIDI channel-voice message (midi.event): type is the status nibble
+  // (0x80..0xE0), channel 0..15.
+  struct Midi {
+    uint8_t type = 0x90, channel = 0, data1 = 0, data2 = 0;
+  };
+
   static constexpr double kBlockSec = 128.0 / 44100.0;  // streaming cadence
   static constexpr double kIdleSec = 0.010;             // handshake, telemetry, credit
   static constexpr double kSilenceSec = 0.5;            // no good frame: hand-shake again
@@ -96,6 +112,15 @@ class Master {
   // put in a batch. Read from another task they are approximate (display).
   uint32_t settingsAcked() const { return settingsAcked_; }
   size_t settingsPending() const;
+
+  // Queues a MIDI event for the Teensy's synth. Single producer, like set()
+  // (it may be the same task as set()). False if the queue is full or the
+  // event is invalid.
+  bool sendMidi(const Midi& e);
+  // Events in batches the peer acked, and events dropped (link down, peer
+  // reset, or note-ons the peer was too busy for). Approximate from other tasks.
+  uint32_t midiAcked() const { return midiAcked_; }
+  uint32_t midiDropped() const { return midiDropped_; }
 
   bool linked() const { return peerHello_; }
   bool versionMismatch() const { return versionMismatch_; }
@@ -122,8 +147,8 @@ class Master {
   void markAllPending();
   size_t buildBatch(uint8_t* out);  // the next batch's messages; 0 = nothing to send
 
-  // Slots for coalescing: synth ids 1..11, fx ids 1..5, engine source/gain/tone.
-  static constexpr int kSynthSlots = 12, kFxSlots = 6;
+  // Slots for coalescing: synth ids 1..13, fx ids 1..5, engine source/gain/tone.
+  static constexpr int kSynthSlots = 14, kFxSlots = 6;
   enum EngineSlot { kSlotSource, kSlotGain, kSlotTone, kEngineSlots };
   struct Slot {
     bool set = false;      // a value has been given (re-sent after handshakes)
@@ -138,6 +163,22 @@ class Master {
   Setting setQ_[kSetQueue];
   std::atomic<uint32_t> setHead_{0}, setTail_{0};
   uint32_t settingsInBatch_ = 0, settingsAcked_ = 0;
+
+  // MIDI: hand-off queue from sendMidi(), the batch in flight's events (for
+  // Busy), and note-offs to re-send first.
+  static constexpr uint32_t kMidiQueue = 256;
+  static constexpr size_t kMidiPerBatch = 60;  // 4 + 60 * 4 bytes, within the 256-byte batch
+  Midi midiQ_[kMidiQueue];
+  std::atomic<uint32_t> midiHead_{0}, midiTail_{0};
+  Midi midiInBatch_[kMidiPerBatch];
+  size_t midiInBatchN_ = 0;
+  Midi midiRetry_[kMidiPerBatch];
+  size_t midiRetryN_ = 0;
+  std::atomic<uint32_t> midiAcked_{0}, midiDropped_{0};
+  bool midiWaiting() const {
+    return midiRetryN_ > 0 || midiHead_.load(std::memory_order_acquire) != midiTail_.load(std::memory_order_relaxed);
+  }
+  void dropQueuedMidi();
 
   MasterTransport& t_;
   Config cfg_;

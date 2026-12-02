@@ -13,3 +13,4 @@
 # ESP-IDF (PlatformIO generates sdkconfig.<env>; commit sdkconfig.defaults instead)
 sdkconfig.*
 !sdkconfig.defaults
+.vscode/settings.json

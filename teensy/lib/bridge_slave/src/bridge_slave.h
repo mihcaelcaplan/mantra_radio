@@ -19,9 +19,20 @@
 #include "bridge/frame.h"
 #include "bridge/link_test.h"
 #include "bridge/message.h"
+#include "bridge/protocol.h"
 #include "bridge/transport.h"
 #include "engine.h"
 #include "synth_source.h"
+
+// One synth.param or fx.param (msg::kSynthParam / kFxParam) applied to the
+// synth through its main-loop setters. The dispatcher uses it, and so can
+// anything else holding settings in wire form (the host's teensy_live).
+enum class ParamResult : uint8_t {
+  Ok,
+  Busy,  // the settings queue was full: nothing applied
+  Bad,   // unknown type or id, a value that isn't finite or is out of range
+};
+ParamResult applyParam(SynthSource& synth, uint8_t type, const bridge::msg::Param& p);
 
 // What the dispatcher needs from the board.
 class BridgePlatform {

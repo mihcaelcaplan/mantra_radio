@@ -31,6 +31,17 @@ bool wireToSource(uint8_t w, Engine::Source& s) {
 
 int toInt(float v) { return static_cast<int>(std::lround(v)); }
 
+// Wire values are stable; the C++ enum may change.
+Arpeggiator::Mode arpMode(uint8_t wire) {
+  switch (wire) {
+    case msg::kArpDown: return Arpeggiator::Mode::Down;
+    case msg::kArpUpDown: return Arpeggiator::Mode::UpDown;
+    case msg::kArpRandom: return Arpeggiator::Mode::Random;
+    case msg::kArpPlayed: return Arpeggiator::Mode::Played;
+    default: return Arpeggiator::Mode::Up;
+  }
+}
+
 // RAII for BridgePlatform::lockAudio().
 class AudioLock {
  public:
@@ -280,47 +291,60 @@ void BridgeSlave::applyEngine(const Message& m) {
   }
 }
 
+ParamResult applyParam(SynthSource& synth, uint8_t type, const msg::Param& p) {
+  for (float v : p.v)
+    if (!std::isfinite(v)) return ParamResult::Bad;
+  const float* v = p.v;
+  bool ok;
+  if (type == msg::kSynthParam) {
+    switch (p.id) {
+      case msg::kSynthAdsr:       ok = synth.setAdsr(v[0], v[1], v[2], v[3]); break;
+      case msg::kSynthClearAdsr:  ok = synth.clearAdsr(); break;
+      case msg::kSynthFilter:     ok = synth.setFilter(v[0], v[1]); break;
+      case msg::kSynthBrightness: ok = synth.setBrightness(v[0]); break;
+      case msg::kSynthVibrato:    ok = synth.setVibrato(v[0], v[1]); break;
+      case msg::kSynthTremolo:    ok = synth.setTremolo(v[0], v[1]); break;
+      case msg::kSynthGlide:      ok = synth.setGlide(v[0]); break;
+      case msg::kSynthMono:       ok = synth.setMono(v[0] != 0.0f); break;
+      case msg::kSynthTune:       ok = synth.setTune(v[0]); break;
+      case msg::kSynthAlgorithm:  ok = synth.setAlgorithm(toInt(v[0])); break;
+      case msg::kSynthFeedback:   ok = synth.setFeedback(toInt(v[0])); break;
+      case msg::kSynthArp: {
+        const int mode = toInt(v[0]);
+        if (mode > msg::kArpPlayed) return ParamResult::Bad;
+        ok = mode < 0 ? synth.setArp(false)
+                      : synth.setArp(true, arpMode(static_cast<uint8_t>(mode)), v[1], toInt(v[2]), v[3]);
+        break;
+      }
+      case msg::kSynthArpLatch:   ok = synth.setArpLatch(v[0] != 0.0f); break;
+      default: return ParamResult::Bad;
+    }
+  } else if (type == msg::kFxParam) {
+    switch (p.id) {
+      case msg::kFxChorus:    ok = synth.setChorus(v[0], v[1]); break;
+      case msg::kFxDelay:     ok = synth.setDelay(v[0], v[1], v[2]); break;
+      case msg::kFxDelaySync: ok = synth.setDelaySync(v[0], v[1], v[2], v[3]); break;
+      case msg::kFxTempo:     ok = synth.setTempo(v[0]); break;
+      case msg::kFxReverb:    ok = synth.setReverb(v[0], v[1]); break;
+      default: return ParamResult::Bad;
+    }
+  } else {
+    return ParamResult::Bad;
+  }
+  return ok ? ParamResult::Ok : ParamResult::Busy;
+}
+
 void BridgeSlave::applySynthParam(const Message& m) {
   msg::Param p;
   if (!msg::decode(m, p)) return error(msg::kErrBadMessage, m.type);
-  for (float v : p.v)
-    if (!std::isfinite(v)) return error(msg::kErrBadMessage, m.type);
-  const float* v = p.v;
-  bool ok;
-  switch (p.id) {
-    case msg::kSynthAdsr:       ok = synth_.setAdsr(v[0], v[1], v[2], v[3]); break;
-    case msg::kSynthClearAdsr:  ok = synth_.clearAdsr(); break;
-    case msg::kSynthFilter:     ok = synth_.setFilter(v[0], v[1]); break;
-    case msg::kSynthBrightness: ok = synth_.setBrightness(v[0]); break;
-    case msg::kSynthVibrato:    ok = synth_.setVibrato(v[0], v[1]); break;
-    case msg::kSynthTremolo:    ok = synth_.setTremolo(v[0], v[1]); break;
-    case msg::kSynthGlide:      ok = synth_.setGlide(v[0]); break;
-    case msg::kSynthMono:       ok = synth_.setMono(v[0] != 0.0f); break;
-    case msg::kSynthTune:       ok = synth_.setTune(v[0]); break;
-    case msg::kSynthAlgorithm:  ok = synth_.setAlgorithm(toInt(v[0])); break;
-    case msg::kSynthFeedback:   ok = synth_.setFeedback(toInt(v[0])); break;
-    default: return error(msg::kErrBadMessage, m.type);
+  switch (applyParam(synth_, m.type, p)) {
+    case ParamResult::Ok: return;
+    case ParamResult::Busy: return error(msg::kErrBusy, m.type);
+    case ParamResult::Bad: return error(msg::kErrBadMessage, m.type);
   }
-  if (!ok) error(msg::kErrBusy, m.type);
 }
 
-void BridgeSlave::applyFxParam(const Message& m) {
-  msg::Param p;
-  if (!msg::decode(m, p)) return error(msg::kErrBadMessage, m.type);
-  for (float v : p.v)
-    if (!std::isfinite(v)) return error(msg::kErrBadMessage, m.type);
-  const float* v = p.v;
-  bool ok;
-  switch (p.id) {
-    case msg::kFxChorus:    ok = synth_.setChorus(v[0], v[1]); break;
-    case msg::kFxDelay:     ok = synth_.setDelay(v[0], v[1], v[2]); break;
-    case msg::kFxDelaySync: ok = synth_.setDelaySync(v[0], v[1], v[2], v[3]); break;
-    case msg::kFxTempo:     ok = synth_.setTempo(v[0]); break;
-    case msg::kFxReverb:    ok = synth_.setReverb(v[0], v[1]); break;
-    default: return error(msg::kErrBadMessage, m.type);
-  }
-  if (!ok) error(msg::kErrBusy, m.type);
-}
+void BridgeSlave::applyFxParam(const Message& m) { applySynthParam(m); }  // applyParam tells them apart
 
 void BridgeSlave::applyVoice(const Message& m) {
   if (m.n < msg::kVoiceHeader) return error(msg::kErrBadMessage, m.type);

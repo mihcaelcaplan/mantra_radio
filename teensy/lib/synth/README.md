@@ -68,10 +68,23 @@ Effects (`SynthSource` only), in this order after the synth. Each is off at leve
 | `setChorus(rateHz, depth)` | Two modulated delays, one per side: widens the mono synth into stereo. |
 | `setDelay(seconds, feedback, level)` | Echo, up to 1.5 s. Time changes glide (the pitch bends, like Ableton's Repitch). |
 | `setDelaySync(left16ths, right16ths, feedback, level)` | Ableton Simple Delay layout: a time per side in 16th notes at the tempo. `setDelaySync(3, 4, …)` = dotted eighth left, quarter right. |
-| `setTempo(bpm)` | Tempo for `setDelaySync`; synced times follow it. |
+| `setTempo(bpm)` | Tempo for `setDelaySync` and the arpeggiator; synced times follow it. |
 | `setReverb(size, level)` | Freeverb-style room; size 0..1 sets the decay (about 0.5 s to 2 s and beyond). |
 
 The effect buffers and what to do if RAM gets tight are in [fx](../fx/README.md).
+
+### Arpeggiator
+
+`setArp(on, mode, step, octaves, gate)` and `setArpLatch(on)`. While it's on, note-ons and note-offs go to the arpeggiator ([lib/midi](../midi/README.md)) instead of the synth, and it plays the held notes at `setTempo`'s bpm, on block boundaries (~2.9 ms).
+
+| Argument | |
+|------|------|
+| `mode` | `Arpeggiator::Mode::Up`, `Down`, `UpDown`, `Random` or `Played` (the order the keys went down) |
+| `step` | One step in 16th notes: 0.5 = 32nds, 1 = 16ths, 2 = 8ths, 4/3 = 8th triplets |
+| `octaves` | 1..4: the pattern repeats this many octaves up |
+| `gate` | 0.05..1: the share of a step each note sounds |
+
+Turning it on or off releases whatever is sounding, so keys held across the switch need pressing again. CC 123 (all notes off) clears it. The bridge has no message for it yet.
 
 ### MIDI CCs
 
@@ -79,7 +92,7 @@ The effect buffers and what to do if RAM gets tight are in [fx](../fx/README.md)
 
 ### Testing on host
 
-`make -C teensy/host test` runs `host/synth_test.cpp` (and the engine and effects tests) with ASan and UBSan.
+`make -C teensy/host test` runs `host/synth_test.cpp` and `host/arp_test.cpp` (and the engine and effects tests) with ASan and UBSan.
 
 ### Licence
 

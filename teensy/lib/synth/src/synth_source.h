@@ -13,12 +13,17 @@
 //
 // MIDI CCs, besides the synth's own (see FmSynth::controlChange):
 //   91 reverb level, 93 chorus depth, 94 delay level.
+//
+// Arpeggiator (lib/midi/arpeggiator.h): while on, note-ons and note-offs go
+// to it instead of the synth, and it plays the pattern at the tempo the
+// delay sync uses (setTempo).
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 
+#include "arpeggiator.h"
 #include "engine.h"
 #include "effects.h"
 #include "event_queue.h"
@@ -35,7 +40,7 @@ class SynthSource : public BlockRenderer {
   struct Setting {
     enum class Kind : uint8_t {
       Adsr, ClearAdsr, Filter, Brightness, Vibrato, Tremolo, Glide, Mono, Tune,
-      Algorithm, Feedback, Chorus, Delay, DelaySync, Tempo, Reverb
+      Algorithm, Feedback, Chorus, Delay, DelaySync, Tempo, Reverb, Arp, ArpLatch
     };
     Kind kind;
     float v[4];
@@ -46,7 +51,7 @@ class SynthSource : public BlockRenderer {
   // startup, not in the audio context.
   static constexpr float kMaxDelaySeconds = 1.5f;
   explicit SynthSource(uint32_t sampleRate = Engine::kSampleRate)
-      : synth_(sampleRate), chorus_(sampleRate), delay_(sampleRate, kMaxDelaySeconds), reverb_(sampleRate) {}
+      : sampleRate_(sampleRate), synth_(sampleRate), chorus_(sampleRate), delay_(sampleRate, kMaxDelaySeconds), reverb_(sampleRate) {}
 
   // Producer side (main loop). False if the queue is full.
   bool post(const midi::Event& e) { return queue_.push(e); }
@@ -84,6 +89,17 @@ class SynthSource : public BlockRenderer {
   }
   bool setTempo(float bpm) { return set(Setting::Kind::Tempo, bpm); }
   bool setReverb(float size, float level) { return set(Setting::Kind::Reverb, size, level); }
+
+  // Arpeggiator. on: false plays notes as they come. step: one step in 16th
+  // notes (0.5 = 32nds, 2 = 8ths, 4/3 = 8th triplets), at setTempo's bpm.
+  // octaves 1..4; gate 0.05..1 of the step. Turning it on or off releases
+  // whatever is sounding, so press keys again after switching.
+  bool setArp(bool on, Arpeggiator::Mode mode = Arpeggiator::Mode::Up, float step = 1.0f, int octaves = 1,
+              float gate = 0.5f) {
+    return set(Setting::Kind::Arp, on ? static_cast<float>(mode) : -1.0f, step, static_cast<float>(octaves), gate);
+  }
+  // Latch: released notes keep arpeggiating until a new chord starts.
+  bool setArpLatch(bool on) { return set(Setting::Kind::ArpLatch, on ? 1.0f : 0.0f); }
 
   // Loads a DX7 voice, main loop side: a 155-byte VCED, or a 128-byte packed
   // bulk-dump entry. Applied at the start of the next block (playing notes
@@ -124,10 +140,13 @@ class SynthSource : public BlockRenderer {
   void syncDelay();  // sixteenths at the tempo -> delay times
   void applyVoice();
 
+  uint32_t sampleRate_;
   FmSynth synth_;
   fx::Chorus chorus_;
   fx::Delay delay_;
   fx::Reverb reverb_;
+  Arpeggiator arp_;
+  bool arpOn_ = false;
   bool idled_ = false;  // idle() ran since the last render()
   uint8_t voice_[155];
   bool voicePacked_ = false;

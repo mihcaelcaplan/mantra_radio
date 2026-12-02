@@ -69,6 +69,37 @@ teensy/host/build/teensy_sim --in song.wav --ppm 200 \
 
 Stats print to stderr at exit: underruns, frames dropped or repeated for drift, and frames the fifo couldn't fit.
 
+## Playing the synth live (macOS)
+
+`teensy_live` plays the Teensy's synth on the Mac's speakers, from the computer keyboard or any MIDI device. It opens a window with a slider for every sound setting: envelope, filter, tone, LFO, chorus, delay, reverb and the arpeggiator. The ESP32 and the bridge are not involved.
+
+```sh
+make -C teensy/host live        # or: teensy/host/build/teensy_live --volume 0.3
+```
+
+- **Audio out:** a CoreAudio callback stands in for the I2S interrupt. It calls `Engine::render()` in 128-frame blocks, as `AudioEngineNode::update()` does on the board.
+- **MIDI in:** CoreMIDI (every source, hot-plugged) and the keyboard post into `SynthSource` from the main loop, as `usbMIDI` does in the board's `loop()`.
+- **Settings:** the sliders send `synth.param`, `fx.param` and `engine.gain` values. `teensy_live` applies them with `applyParam()`, the dispatcher's own translation (`lib/bridge_slave`), so they set exactly what the bridge would.
+- **Keys** (with the window focused, by position, so any keyboard layout works): `a w s e d f t g y h u j k o l p ; '` play C to F, `z`/`x` change octave, `c`/`v` change velocity, space releases all notes. Esc, Cmd-Q, closing the window or Ctrl-C in the terminal quits. Notes hold exactly as long as the key does.
+- **Code:** the window is `teensy/host/synth_window.mm`, shared with `esp32_live` below; `teensy/host/live.mm` is the Teensy side.
+
+### Through the bridge
+
+The same window as the ESP32, playing the Teensy over the bridge protocol:
+
+```sh
+make -C esp32/host live
+# or by hand, Teensy side first:
+teensy/host/build/teensy_live --bridge /tmp/mr.sock &
+esp32/host/build/esp32_live --sock /tmp/mr.sock
+```
+
+- **`teensy_live --bridge PATH`:** no window. The real dispatcher (`lib/bridge_slave`) runs in a `loop()` on the main thread, CoreAudio renders, and a mutex stands in for `AudioNoInterrupts()` around the engine setters. CoreMIDI still posts directly into `SynthSource`, as USB MIDI does on the board.
+- **`esp32_live`:** the window, feeding `bridge::Master` (`sendMidi()` for keys, `set()` for sliders), which runs on its own thread, as the firmware's bridge task does. It sets `engine.source` to synth, since there is no audio stream. Its status line shows the link, the settings and MIDI acked, and drops.
+- **What it exercises:** framing, CRC, the handshake, reliable batches with acks and resends, Busy handling, and the dispatcher, all at real-time speed. Notes typically arrive within a transfer or two.
+- **What it doesn't:** on the real hardware a MIDI keyboard plugs into the Teensy's USB, not the ESP32. Notes over the bridge here stand in for the ESP32's own generative MIDI (phase 2). The sliders take the path the phone or web settings will take.
+- **Restarts:** `esp32_live` waits for the Teensy side and reconnects if it restarts; a restarted Teensy gets every setting again (`errors.md`: peer reset).
+
 ## ESP32 sim against teensy_sim
 
 The two firmwares' host builds, talking the bridge protocol over a Unix socket. Start the Teensy end first; it listens, and `esp32_sim` connects:

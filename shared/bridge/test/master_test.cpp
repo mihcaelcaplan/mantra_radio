@@ -45,6 +45,10 @@ struct Slave {
   uint8_t lastSource = 0xFF;
   float lastGain = -1;
   bool busyOnce = false;     // answer the next settings batch with link.error 3 (Busy)
+  bool busyMidiOnce = false; // same, for the next midi.event
+  std::vector<Master::Midi> midi;  // every event applied, in order
+  double* clock = nullptr;         // the rig's time, to stamp arrivals
+  std::vector<double> midiAt;
   uint8_t reply[kTransferSize] = {};
 
   uint8_t busyType = 0;
@@ -98,6 +102,18 @@ struct Slave {
           busyType = m.type;  // dropped: reply link.error 3
           continue;
         }
+        if (fresh && m.type == msg::kMidiEvent && busyMidiOnce) {
+          busyMidiOnce = false;
+          busyType = m.type;
+          continue;
+        }
+        if (fresh && m.type == msg::kMidiEvent) {
+          for (uint8_t i = 0; i < m.body[0]; ++i) {
+            const uint8_t* e = m.body + msg::kMidiHeader + i * msg::kMidiEventSize;
+            midi.push_back(Master::Midi{e[0], e[1], e[2], e[3]});
+            midiAt.push_back(clock ? *clock : 0);
+          }
+        }
         if (fresh && m.type == msg::kSynthParam) { msg::decode(m, lastSynth); ++settings; }
         if (fresh && m.type == msg::kFxParam) { msg::decode(m, lastFx); ++settings; }
         if (fresh && m.type == msg::kEngineSource) { lastSource = m.body[0]; ++settings; }
@@ -138,6 +154,7 @@ struct Rig {
     cfg.holdFrames = 8192;
     cfg.build = "test";
     master = new Master(link.master(), cfg);
+    slave.clock = &t;
     slave.begin();
   }
   ~Rig() { delete master; }
@@ -378,6 +395,19 @@ void testSettingsResentAfterReset() {
   CHECK(rig.slave.lastSynth.id == msg::kSynthFilter && rig.slave.lastSynth.v[0] == 1500.0f);
 }
 
+void testArpSettingText() {
+  Master::Setting s;
+  const char* err = "";
+  CHECK(text::parse("arp", "2,1,2,0.5", s, err));
+  CHECK(s.type == msg::kSynthParam && s.p.id == msg::kSynthArp && s.p.v[0] == 2.0f && s.p.v[2] == 2.0f);
+  CHECK(text::parse("arplatch", "1", s, err) && s.p.id == msg::kSynthArpLatch);
+  Rig rig;
+  rig.run(0.2);
+  CHECK(rig.master->set(setting("arp", "-1,1,1,0.5")));
+  rig.run(0.05);
+  CHECK(rig.slave.lastSynth.id == msg::kSynthArp && rig.slave.lastSynth.v[0] == -1.0f);
+}
+
 void testSettingsBusy() {
   Rig rig;
   rig.run(0.2);
@@ -405,6 +435,86 @@ void testSettingsQueueAndInvalid() {
   int accepted = 0;
   for (int i = 0; i < 40; ++i) accepted += m.set(setting("gain", "0.5")) ? 1 : 0;
   CHECK(accepted == 32);
+}
+
+// ---- midi.event
+
+Master::Midi on(uint8_t note) { return Master::Midi{0x90, 0, note, 100}; }
+Master::Midi off(uint8_t note) { return Master::Midi{0x80, 0, note, 0}; }
+
+void testMidiSent() {
+  Rig rig;
+  rig.run(0.2, false);  // linked, no audio: the idle 10 ms cadence
+  CHECK(rig.master->linked());
+  const double sentAt = rig.t;
+  CHECK(rig.master->sendMidi(on(60)));
+  CHECK(rig.master->sendMidi(on(64)));
+  CHECK(rig.master->sendMidi(off(60)));
+  CHECK(rig.master->sendMidi(Master::Midi{0xB0, 3, 74, 90}));
+  rig.run(0.05, false);
+  CHECK(rig.slave.midi.size() == 4);
+  if (rig.slave.midi.size() == 4) {
+    CHECK(rig.slave.midi[0].data1 == 60 && rig.slave.midi[0].type == 0x90);
+    CHECK(rig.slave.midi[1].data1 == 64);
+    CHECK(rig.slave.midi[2].type == 0x80 && rig.slave.midi[2].data1 == 60);
+    CHECK(rig.slave.midi[3].type == 0xB0 && rig.slave.midi[3].channel == 3 && rig.slave.midi[3].data2 == 90);
+    // Sent on the next poll, not at the 10 ms idle step.
+    CHECK(rig.slave.midiAt[0] - sentAt < 0.002);
+  }
+  CHECK(rig.master->midiAcked() == 4 && rig.master->midiDropped() == 0);
+
+  // A burst bigger than one batch: all arrive, in order, batches <= 256 B.
+  rig.slave.midi.clear();
+  for (int i = 0; i < 200; ++i) CHECK(rig.master->sendMidi(i % 2 ? off(uint8_t(i / 2)) : on(uint8_t(i / 2))));
+  rig.run(0.2);
+  CHECK(rig.slave.midi.size() == 200);
+  bool ordered = rig.slave.midi.size() == 200;
+  for (size_t i = 0; ordered && i < 200; ++i) ordered = rig.slave.midi[i].data1 == i / 2;
+  CHECK(ordered);
+  CHECK(rig.slave.batchMaxBytes <= 256);
+  CHECK(rig.master->stats().holdDrops == 0);  // audio kept flowing alongside
+}
+
+void testMidiDroppedWhileUnlinked() {
+  Rig rig;
+  CHECK(rig.master->sendMidi(on(60)));  // before any handshake
+  rig.run(0.2);
+  CHECK(rig.master->linked());
+  CHECK(rig.slave.midi.empty());
+  CHECK(rig.master->midiDropped() == 1);
+}
+
+void testMidiBusy() {
+  Rig rig;
+  rig.run(0.2);
+  rig.slave.busyMidiOnce = true;  // the Teensy's MIDI queue is full once
+  CHECK(rig.master->sendMidi(on(60)));
+  CHECK(rig.master->sendMidi(off(62)));
+  CHECK(rig.master->sendMidi(Master::Midi{0x90, 0, 64, 0}));  // note-on with velocity 0 is an off
+  rig.run(0.05);
+  CHECK(rig.slave.midi.size() == 2);  // only the offs came back
+  if (rig.slave.midi.size() == 2) {
+    CHECK(rig.slave.midi[0].data1 == 62);
+    CHECK(rig.slave.midi[1].data1 == 64);
+  }
+  CHECK(rig.master->midiDropped() == 1);  // the note-on
+}
+
+void testMidiInvalidAndQueue() {
+  LoopbackLink link;
+  std::vector<int16_t> hold(2 * 64);
+  Master::Config cfg;
+  cfg.hold = hold.data();
+  cfg.holdFrames = 64;
+  Master m(link.master(), cfg);
+  CHECK(!m.sendMidi(Master::Midi{0x70, 0, 60, 100}));
+  CHECK(!m.sendMidi(Master::Midi{0x91, 0, 60, 100}));
+  CHECK(!m.sendMidi(Master::Midi{0x90, 16, 60, 100}));
+  CHECK(!m.sendMidi(Master::Midi{0x90, 0, 128, 100}));
+  CHECK(!m.sendMidi(Master::Midi{0xF0, 0, 0, 0}));
+  int accepted = 0;
+  for (int i = 0; i < 300; ++i) accepted += m.sendMidi(on(60)) ? 1 : 0;
+  CHECK(accepted == 256);
 }
 
 // ---- link.test
@@ -613,7 +723,12 @@ int main() {
   testSettingsSent();
   testSettingsResentAfterReset();
   testSettingsBusy();
+  testArpSettingText();
   testSettingsQueueAndInvalid();
+  testMidiSent();
+  testMidiDroppedWhileUnlinked();
+  testMidiBusy();
+  testMidiInvalidAndQueue();
   testPrbs();
   testLinkTestClean();
   testLinkTestFaults();

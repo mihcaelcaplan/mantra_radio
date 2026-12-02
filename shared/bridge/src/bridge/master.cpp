@@ -73,6 +73,25 @@ bool Master::set(const Setting& s) {
   return true;
 }
 
+bool Master::sendMidi(const Midi& e) {
+  if (e.type < 0x80 || e.type > 0xE0 || (e.type & 0x0F) || e.channel > 15 || e.data1 > 127 || e.data2 > 127)
+    return false;
+  const uint32_t h = midiHead_.load(std::memory_order_relaxed);
+  if (h - midiTail_.load(std::memory_order_acquire) >= kMidiQueue) return false;
+  midiQ_[h % kMidiQueue] = e;
+  midiHead_.store(h + 1, std::memory_order_release);
+  return true;
+}
+
+void Master::dropQueuedMidi() {
+  const uint32_t h = midiHead_.load(std::memory_order_acquire);
+  const uint32_t t = midiTail_.load(std::memory_order_relaxed);
+  const uint32_t n = static_cast<uint32_t>(h - t + midiRetryN_);
+  if (n) midiDropped_.fetch_add(n, std::memory_order_relaxed);
+  midiTail_.store(h, std::memory_order_release);
+  midiRetryN_ = 0;
+}
+
 void Master::drainSettings() {
   uint32_t t = setTail_.load(std::memory_order_relaxed);
   const uint32_t h = setHead_.load(std::memory_order_acquire);
@@ -146,6 +165,37 @@ size_t Master::buildBatch(uint8_t* out) {
   addEngine(kSlotTone);
   for (int i = 1; i < kSynthSlots; ++i) addParam(msg::kSynthParam, synth_[i]);
   for (int i = 1; i < kFxSlots; ++i) addParam(msg::kFxParam, fx_[i]);
+
+  // MIDI after the settings, so a setting sent before a note applies first
+  // (SynthSource applies its settings before its notes anyway). Re-sent
+  // note-offs go ahead of new events.
+  midiInBatchN_ = 0;
+  if (midiWaiting()) {
+    const size_t room = w.maxBody() < msg::kMidiHeader ? 0 : (w.maxBody() - msg::kMidiHeader) / msg::kMidiEventSize;
+    const size_t cap = room < kMidiPerBatch ? room : kMidiPerBatch;
+    size_t n = 0;
+    for (size_t i = 0; i < midiRetryN_ && n < cap; ++i) midiInBatch_[n++] = midiRetry_[i];
+    const size_t retried = n;
+    for (size_t i = retried; i < midiRetryN_; ++i) midiRetry_[i - retried] = midiRetry_[i];
+    midiRetryN_ -= retried;
+    uint32_t t = midiTail_.load(std::memory_order_relaxed);
+    const uint32_t h = midiHead_.load(std::memory_order_acquire);
+    for (; t != h && n < cap; ++t) midiInBatch_[n++] = midiQ_[t % kMidiQueue];
+    midiTail_.store(t, std::memory_order_release);
+    if (n) {
+      uint8_t* b = w.reserve(msg::kMidiEvent, static_cast<uint16_t>(msg::kMidiHeader + n * msg::kMidiEventSize));
+      b[0] = static_cast<uint8_t>(n);  // room was checked above
+      b[1] = b[2] = b[3] = 0;
+      for (size_t i = 0; i < n; ++i) {
+        uint8_t* e = b + msg::kMidiHeader + i * msg::kMidiEventSize;
+        e[0] = midiInBatch_[i].type;
+        e[1] = midiInBatch_[i].channel;
+        e[2] = midiInBatch_[i].data1;
+        e[3] = midiInBatch_[i].data2;
+      }
+      midiInBatchN_ = n;
+    }
+  }
   return w.size();
 }
 
@@ -215,7 +265,12 @@ Master::Result Master::poll(double now) {
   const double since = lastXfer_ < 0 ? 1e9 : now - lastXfer_;
   const bool dueBlock = canSendAudio && since >= kBlockSec;
   const bool idle = since >= kIdleSec;
-  if (!(backToBack || dueBlock || idle)) return Result::Idle;
+  // Settings or MIDI to deliver, or a batch waiting for its ack: now, and
+  // back to back until it's acked (flow-control.md, Polling).
+  drainSettings();
+  const bool dueWork = peerHello_ && !versionMismatch_ && (batchBytes_ || midiWaiting() || settingsPending() > 0);
+  if (!peerHello_ || versionMismatch_) dropQueuedMidi();  // nobody to play it: drop, don't burst later
+  if (!(backToBack || dueBlock || dueWork || idle)) return Result::Idle;
 
   // No good frame for 500 ms: the peer is gone or reset. Hand-shake again.
   if (peerHello_ && now - lastGood_ > kSilenceSec) {
@@ -226,8 +281,7 @@ Master::Result Master::poll(double now) {
     ++stats_.rehandshakes;
   }
 
-  // 2. A new batch once the last one is acked: stream start, then settings.
-  drainSettings();
+  // 2. A new batch once the last one is acked: stream start, settings, MIDI.
   if (peerHello_ && !versionMismatch_ && batchBytes_ == 0) {
     batchBytes_ = buildBatch(batch_);
     if (batchBytes_) batchSeq_ = nextRseq(batchSeq_);
@@ -321,6 +375,7 @@ void Master::handleReply(double now, size_t sentNow) {
     ++stats_.batchesAcked;
     settingsAcked_ += settingsInBatch_;
     settingsInBatch_ = 0;
+    midiAcked_.fetch_add(static_cast<uint32_t>(midiInBatchN_), std::memory_order_relaxed);
   }
 
   MessageReader rd(rp, rh.len);
@@ -339,6 +394,8 @@ void Master::handleReply(double now, size_t sentNow) {
       }
       if (!peerHello_) {
         log("handshake ok, peer \"%s\" v%u.%u", peer_.build, unsigned(rh.version), unsigned(peer_.versionMinor));
+        dropQueuedMidi();  // the peer restarted: notes for its old state are stale
+        midiInBatchN_ = 0;
         batchBytes_ = 0;  // a completed handshake restarts the batch count
         batchSeq_ = 0;
         streamStartPending_ = true;  // so the peer plays the stream
@@ -359,6 +416,17 @@ void Master::handleReply(double now, size_t sentNow) {
       if (type == msg::kEngineSource && engine_[kSlotSource].set) engine_[kSlotSource].pending = true;
       if (type == msg::kEngineGain && engine_[kSlotGain].set) engine_[kSlotGain].pending = true;
       if (type == msg::kEngineTone && engine_[kSlotTone].set) engine_[kSlotTone].pending = true;
+      if (type == msg::kMidiEvent) {
+        // The whole midi.event was dropped. Re-send its note-offs only: a
+        // late note-on is worse than a missed one (messages.md).
+        for (size_t i = 0; i < midiInBatchN_; ++i) {
+          const Midi& e = midiInBatch_[i];
+          const bool off = e.type == 0x80 || (e.type == 0x90 && e.data2 == 0);
+          if (off && midiRetryN_ < kMidiPerBatch) midiRetry_[midiRetryN_++] = e;
+          else midiDropped_.fetch_add(1, std::memory_order_relaxed);
+        }
+        midiInBatchN_ = 0;
+      }
     } else if (m.type == msg::kEngineStats && msg::decode(m, peerStats_)) {
       haveStats_ = true;
     } else if (m.type == msg::kLog) {
