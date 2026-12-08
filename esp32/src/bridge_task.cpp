@@ -17,6 +17,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "teensy_update.h"
 
 namespace {
 
@@ -80,6 +81,7 @@ int16_t gPcm[2 * 512];  // one hand-off chunk from the A2DP ring
 #else
     for (size_t n; (n = a2dp::read(gPcm, 512)) > 0;) master.pushAudio(gPcm, n);
 #endif
+    teensy_update_poll(master);  // starts an update uploaded at /update
     // Yield when idle (1 ms tick, sdkconfig.defaults) and after a failure,
     // so a transfer that fails fast can't starve the idle task's watchdog.
     if (master.poll(t) != bridge::Master::Result::Transferred) vTaskDelay(1);

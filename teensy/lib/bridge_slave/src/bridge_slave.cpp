@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "bridge/crc32.h"
 #include "bridge/packer.h"
 #include "bridge/protocol.h"
 
@@ -67,6 +68,11 @@ void BridgeSlave::begin() {
 }
 
 bool BridgeSlave::service() {
+  // fw.commit was accepted and its reply has had time to go out: install.
+  if (fwInstallDue_ && static_cast<int32_t>(platform_.millis() - fwInstallAt_) >= 0) {
+    fwInstallDue_ = false;
+    fw_->install(fwStatus_.size);  // the board reboots; a test store returns
+  }
   if (!link_.poll(rx_)) return false;
   stats_.transfers++;
 
@@ -212,6 +218,9 @@ void BridgeSlave::apply(const Message& m) {
     case msg::kSynthParam: applySynthParam(m); return;
     case msg::kFxParam: applyFxParam(m); return;
     case msg::kSynthVoice: applyVoice(m); return;
+    case msg::kFwBegin:
+    case msg::kFwData:
+    case msg::kFwCommit: applyFirmware(m); return;
     default: return;  // link.error from the master, link.log, unknown types: skip
   }
 }
@@ -361,6 +370,65 @@ void BridgeSlave::applyVoice(const Message& m) {
   if (!ok) error(msg::kErrBusy, m.type);
 }
 
+void BridgeSlave::fwFail(uint8_t error) {
+  fwStatus_.state = msg::kFwFailed;
+  fwStatus_.error = error;
+}
+
+// The batches deliver fw.* in order and exactly once, so the checks here
+// are against bugs and a master that restarted, not a lossy link.
+void BridgeSlave::applyFirmware(const Message& m) {
+  if (!fw_) return error(msg::kErrBadMessage, m.type);
+  switch (m.type) {
+    case msg::kFwBegin: {
+      if (m.n < msg::kFwBeginSize) return error(msg::kErrBadMessage, m.type);
+      const uint32_t size = getU32(m.body);
+      fwStatus_ = msg::FwStatus();
+      fwStatus_.size = size;
+      fwCrc_ = getU32(m.body + 4);
+      fwErased_ = 0;
+      fwInstallDue_ = false;
+      if (size == 0 || size > fw_->capacity()) return fwFail(msg::kFwTooBig);
+      fwStatus_.state = msg::kFwReceiving;
+      // Silence while flashing: erases stop interrupts for tens of ms.
+      AudioLock lock(platform_);
+      engine_.setSource(Engine::Source::Silence);
+      streaming_ = false;
+      return;
+    }
+    case msg::kFwData: {
+      if (fwStatus_.state != msg::kFwReceiving) {
+        if (fwStatus_.state != msg::kFwFailed) fwFail(msg::kFwBadOffset);
+        return;
+      }
+      if (m.n < msg::kFwDataHeader) return error(msg::kErrBadMessage, m.type);
+      const uint32_t offset = getU32(m.body);
+      const uint32_t n = m.n - msg::kFwDataHeader;
+      if (offset != fwStatus_.written || n > fwStatus_.size - offset) return fwFail(msg::kFwBadOffset);
+      while (fwErased_ < offset + n) {
+        if (!fw_->eraseSector(fwErased_)) return fwFail(msg::kFwFlash);
+        fwErased_ += FirmwareStore::kSector;
+      }
+      if (!fw_->write(offset, m.body + msg::kFwDataHeader, n)) return fwFail(msg::kFwFlash);
+      fwStatus_.written += n;
+      return;
+    }
+    case msg::kFwCommit: {
+      if (fwStatus_.state != msg::kFwReceiving) {
+        if (fwStatus_.state != msg::kFwFailed) fwFail(msg::kFwIncomplete);
+        return;
+      }
+      if (fwStatus_.written != fwStatus_.size) return fwFail(msg::kFwIncomplete);
+      if (crc32(fw_->data(), fwStatus_.size) != fwCrc_) return fwFail(msg::kFwBadCrc);
+      if (!msg::isUpdatableImage(fw_->data(), fwStatus_.size)) return fwFail(msg::kFwNotImage);
+      fwStatus_.state = msg::kFwInstalling;
+      fwInstallDue_ = true;
+      fwInstallAt_ = platform_.millis() + kInstallDelayMs;
+      return;
+    }
+  }
+}
+
 void BridgeSlave::buildReply() {
   if (linkTest_.active()) {
     // Test mode: the report and our own full-width link.test, nothing else.
@@ -390,7 +458,8 @@ void BridgeSlave::buildReply() {
 
   if (helloDue_) {
     msg::Hello hello;
-    hello.caps = msg::kCapStream | msg::kCapSynth | (synth_.effectsOk() ? msg::kCapFx : 0u);
+    hello.caps = msg::kCapStream | msg::kCapSynth | (synth_.effectsOk() ? msg::kCapFx : 0u) |
+                 (fw_ ? msg::kCapFwUpdate : 0u);
     std::memcpy(hello.build, build_, sizeof(hello.build));
     if (uint8_t* b = w.reserve(msg::kHello, msg::kHelloSize)) msg::encode(hello, b);
     // Before the handshake, keep saying hello in every reply. After it,
@@ -431,6 +500,10 @@ void BridgeSlave::buildReply() {
     if (uint8_t* b = w.reserve(msg::kSynthStatus, msg::kSynthStatusSize)) msg::encode(ss, b);
   } else {
     fill = engine_.fifo().size();
+  }
+
+  if (fwStatus_.state != msg::kFwIdle) {  // every reply while an update is on
+    if (uint8_t* b = w.reserve(msg::kFwStatus, msg::kFwStatusSize)) msg::encode(fwStatus_, b);
   }
 
   Header h;

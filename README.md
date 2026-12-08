@@ -25,6 +25,8 @@ pio run -t upload
 pio device monitor
 ```
 
+Once both run, later Teensy builds can also go through the ESP32: join its `mantra radio xxxxxx` WiFi (`xxxxxx` is unique per unit), open http://192.168.4.1/update and drop `teensy/.pio/build/teensy41/firmware.hex` (see [Teensy firmware update](docs/bridge/messages.md#teensy-firmware-update)).
+
 Run the host tests without hardware:
 
 ```sh

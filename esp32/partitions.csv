@@ -1,6 +1,7 @@
 # mantra radio ESP32 partitions (4 MB flash). One 3 MB app partition: WiFi +
 # HTTP + Bluetooth A2DP + the bridge don't fit the default 1 MB. No OTA yet;
 # when it comes, split factory into ota_0/ota_1 (2 x 1.5 MB) plus otadata.
+# storage holds a Teensy firmware image uploaded at /update (teensy_update.cpp).
 # Name,    Type, SubType, Offset,   Size
 nvs,       data, nvs,     0x9000,   0x6000
 phy_init,  data, phy,     0xf000,   0x1000

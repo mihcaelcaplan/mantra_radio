@@ -6,7 +6,9 @@
 #include <cstring>
 #include <vector>
 
+#include "bridge/crc32.h"
 #include "bridge/loopback.h"
+#include "bridge/master.h"
 #include "bridge/packer.h"
 #include "bridge/protocol.h"
 #include "bridge_slave.h"
@@ -561,6 +563,177 @@ void testVoice() {
   CHECK(rig.synth.postVoice(body + 4, false));  // picked up
   rig.render(1);
 }
+// ---- Firmware update: the real Master against the real dispatcher.
+
+struct RamStore : FirmwareStore {
+  std::vector<uint8_t> buf = std::vector<uint8_t>(64 * 1024, 0);
+  int erases = 0;
+  bool writesIntoErased = true;
+  uint32_t installed = 0;
+  uint32_t capacity() const override { return static_cast<uint32_t>(buf.size()); }
+  bool eraseSector(uint32_t off) override {
+    CHECK(off % kSector == 0);
+    std::memset(buf.data() + off, 0xFF, kSector);
+    ++erases;
+    return true;
+  }
+  bool write(uint32_t off, const uint8_t* d, size_t n) override {
+    for (size_t i = 0; i < n; ++i) {
+      if (buf[off + i] != 0xFF) writesIntoErased = false;
+      buf[off + i] = d[i];
+    }
+    return true;
+  }
+  const uint8_t* data() const override { return buf.data(); }
+  void install(uint32_t size) override { installed = size; }
+};
+
+std::vector<uint8_t> fakeImage(size_t n, bool withId = true) {
+  std::vector<uint8_t> v(n);
+  uint32_t x = 12345;
+  for (auto& b : v) b = static_cast<uint8_t>(x = x * 1103515245u + 12345u);
+  putU32(v.data(), 0x42464346u);           // "FCFB"
+  putU32(v.data() + 0x1000, 0x432000D1u);  // IVT header
+  if (withId) std::memcpy(v.data() + n / 2, msg::kFwImageId, sizeof(msg::kFwImageId) - 1);
+  return v;
+}
+
+bool readImage(uint32_t off, uint8_t* out, size_t n, void* ctx) {
+  auto* v = static_cast<std::vector<uint8_t>*>(ctx);
+  if (off + n > v->size()) return false;
+  std::memcpy(out, v->data() + off, n);
+  return true;
+}
+
+bool dropEvery7th(LoopbackLink::Dir, uint8_t*, size_t, uint32_t n, void*) { return n % 7 != 3; }
+
+struct FwRig {
+  LoopbackLink link;
+  Engine engine;
+  SynthSource synth;
+  TestPlatform platform;
+  RamStore store;
+  BridgeSlave* slave = nullptr;
+  std::vector<int16_t> hold = std::vector<int16_t>(2 * 1024);
+  Master::Config cfg;
+  Master* master = nullptr;
+  double t = 0;
+
+  explicit FwRig(bool withStore = true) {
+    engine.setSynth(&synth);
+    engine.setSource(Engine::Source::Synth);
+    cfg.hold = hold.data();
+    cfg.holdFrames = 1024;
+    master = new Master(link.master(), cfg);
+    boot(withStore);
+  }
+  ~FwRig() {
+    delete master;
+    delete slave;
+  }
+  // A fresh dispatcher, as after the Teensy reboots.
+  void boot(bool withStore = true) {
+    delete slave;
+    slave = new BridgeSlave(link.slave(), engine, synth, platform, "test");
+    if (withStore) slave->setFirmwareStore(&store);
+    slave->begin();
+  }
+  void run(double seconds) {
+    const double end = t + seconds;
+    while (t < end) {
+      platform.now = static_cast<uint32_t>(t * 1000);
+      if (master->poll(t) == Master::Result::Idle) {
+        t += 100e-6;
+        continue;
+      }
+      t += 0.00082;
+      slave->service();
+    }
+  }
+};
+
+void testFirmwareUpdate(bool lossy) {
+  static FwRig* rig;
+  rig = new FwRig;
+  if (lossy) rig->link.setFault(dropEvery7th, nullptr);
+  rig->run(0.1);
+  CHECK(rig->master->linked());
+  std::vector<uint8_t> img = fakeImage(20000);  // not a whole number of chunks
+  CHECK(rig->master->startFirmware(20000, crc32(img.data(), img.size()), readImage, &img));
+  rig->run(3.0);
+  CHECK(rig->master->fwPhase() == Master::FwPhase::Installing);
+  CHECK(rig->master->fwAcked() == 20000);
+  CHECK(rig->store.installed == 20000);
+  CHECK(std::memcmp(rig->store.buf.data(), img.data(), img.size()) == 0);
+  CHECK(rig->store.erases == 5);
+  CHECK(rig->store.writesIntoErased);
+  CHECK(rig->engine.source() == Engine::Source::Silence);
+  CHECK(rig->slave->firmwareStatus().state == msg::kFwInstalling);
+  if (lossy) CHECK(rig->slave->stats().badFrames > 10 && rig->slave->stats().duplicates > 10);
+  rig->boot();  // the Teensy reboots into the new image
+  rig->run(1.0);
+  CHECK(rig->master->fwPhase() == Master::FwPhase::Done);
+  CHECK(rig->master->linked());
+  delete rig;
+}
+
+void testFirmwareRejected() {
+  static FwRig* rig;
+  {  // wrong crc: nothing installed
+    rig = new FwRig;
+    rig->run(0.1);
+    std::vector<uint8_t> img = fakeImage(9000);
+    CHECK(rig->master->startFirmware(9000, crc32(img.data(), img.size()) ^ 1, readImage, &img));
+    rig->run(2.0);
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Failed);
+    CHECK(std::strcmp(rig->master->fwFailure(), "crc mismatch") == 0);
+    rig->run(0.5);
+    CHECK(rig->store.installed == 0);
+    delete rig;
+  }
+  {  // no updater id in the image
+    rig = new FwRig;
+    rig->run(0.1);
+    std::vector<uint8_t> img = fakeImage(9000, false);
+    CHECK(rig->master->startFirmware(9000, crc32(img.data(), img.size()), readImage, &img));
+    rig->run(2.0);
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Failed);
+    CHECK(std::strcmp(rig->master->fwFailure(), msg::fwErrorText(msg::kFwNotImage)) == 0);
+    CHECK(rig->store.installed == 0);
+    delete rig;
+  }
+  {  // bigger than the Teensy's buffer
+    rig = new FwRig;
+    rig->run(0.1);
+    std::vector<uint8_t> img = fakeImage(70000);
+    CHECK(rig->master->startFirmware(70000, crc32(img.data(), img.size()), readImage, &img));
+    rig->run(1.0);
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Failed);
+    CHECK(std::strcmp(rig->master->fwFailure(), msg::fwErrorText(msg::kFwTooBig)) == 0);
+    CHECK(rig->store.erases == 0);
+    delete rig;
+  }
+  {  // a Teensy without the updater says so in its hello
+    rig = new FwRig(false);
+    rig->run(0.1);
+    std::vector<uint8_t> img = fakeImage(9000);
+    CHECK(!rig->master->startFirmware(9000, 0, readImage, &img));
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Failed);
+    delete rig;
+  }
+  {  // the Teensy never comes back
+    rig = new FwRig;
+    rig->run(0.1);
+    std::vector<uint8_t> img = fakeImage(9000);
+    CHECK(rig->master->startFirmware(9000, crc32(img.data(), img.size()), readImage, &img));
+    rig->run(2.0);
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Installing);
+    rig->link.setFault([](LoopbackLink::Dir, uint8_t*, size_t, uint32_t, void*) { return false; }, nullptr);
+    rig->run(Master::kFwInstallTimeoutSec + 1);
+    CHECK(rig->master->fwPhase() == Master::FwPhase::Failed);
+    delete rig;
+  }
+}
 }  // namespace
 
 int main() {
@@ -576,6 +749,9 @@ int main() {
   testVoice();
   testSimClock();
   testLinkTest();
+  testFirmwareUpdate(false);
+  testFirmwareUpdate(true);
+  testFirmwareRejected();
   if (failures) return 1;
   std::fprintf(stderr, "bridge_slave_test: all passed\n");
   return 0;

@@ -30,6 +30,11 @@
 // back until their batch is acked (flow-control.md, Polling), so a note
 // reaches the Teensy within a transfer or two instead of the 10 ms idle step.
 //
+// startFirmware() sends a Teensy firmware image (fw.* messages) as
+// reliable batches, one 512-byte chunk each, while settings and MIDI wait.
+// After fw.commit is acked the Teensy installs and reboots; the next
+// handshake ends the update. A handshake before that fails it.
+//
 // Config::linkTest switches to bench bring-up: every poll() runs a transfer
 // carrying only a full-width link.test (no hello, no audio), and checks the
 // slave's link.test and link.test_report coming back (protocol.h).
@@ -122,6 +127,28 @@ class Master {
   uint32_t midiAcked() const { return midiAcked_; }
   uint32_t midiDropped() const { return midiDropped_; }
 
+  // ---- Teensy firmware update.
+  enum class FwPhase : uint8_t {
+    None,
+    Sending,     // fw.begin, fw.data, fw.commit going out
+    Installing,  // commit acked: the Teensy copies the image and reboots
+    Done,        // the Teensy came back (new handshake)
+    Failed,      // see fwFailure()
+  };
+  // Reads n bytes of the image at offset into out. Called from poll().
+  using FwRead = bool (*)(uint32_t offset, uint8_t* out, size_t n, void* ctx);
+  static constexpr double kFwInstallTimeoutSec = 60.0;
+  // Starts an update. Call from the poll() task, not another one. False
+  // (and phase Failed) if one is running, no Teensy is linked, or it has
+  // no updater.
+  bool startFirmware(uint32_t size, uint32_t crc, FwRead read, void* ctx);
+  // Readable from another task (display): phase, bytes the Teensy acked,
+  // and why it failed.
+  FwPhase fwPhase() const { return fwPhase_.load(std::memory_order_acquire); }
+  uint32_t fwAcked() const { return fwAcked_.load(std::memory_order_relaxed); }
+  uint32_t fwSize() const { return fwSize_; }
+  const char* fwFailure() const { return fwFailure_; }
+
   bool linked() const { return peerHello_; }
   bool versionMismatch() const { return versionMismatch_; }
   size_t held() const { return holdSize_; }
@@ -206,6 +233,17 @@ class Master {
   uint8_t rx_[kTransferSize];
   int16_t audio_[2 * 249];
   Stats stats_;
+
+  void fwFail(const char* why);
+  size_t buildFwBatch(uint8_t* out);
+  std::atomic<FwPhase> fwPhase_{FwPhase::None};
+  std::atomic<uint32_t> fwAcked_{0};
+  uint32_t fwSize_ = 0, fwCrc_ = 0, fwNext_ = 0, fwInBatchEnd_ = 0;
+  bool fwBeginSent_ = false, fwCommitSent_ = false, fwCommitInBatch_ = false;
+  double fwInstallStart_ = 0;
+  FwRead fwRead_ = nullptr;
+  void* fwCtx_ = nullptr;
+  const char* fwFailure_ = "";
 
   uint32_t testCounter_ = 0, testSent_ = 0;
   msg::LinkTestCounters testRx_;

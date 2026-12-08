@@ -10,7 +10,7 @@ Direction: M = ESP32 → Teensy, S = Teensy → ESP32. Class R = reliable (part 
 
 | Type | Name | Dir | Class | Body | Maps to |
 |---|---|---|---|---|---|
-| `0x01` | `link.hello` | M, S | U | `u16 version_minor, u16 max_payload, u32 caps, char build[16]` (24 B) | Handshake, see [Errors](errors.md). `caps` bit 0 stream, bit 1 synth, bit 2 fx. |
+| `0x01` | `link.hello` | M, S | U | `u16 version_minor, u16 max_payload, u32 caps, char build[16]` (24 B) | Handshake, see [Errors](errors.md). `caps` bit 0 stream, bit 1 synth, bit 2 fx, bit 3 firmware update (since minor version 2). |
 | `0x02` | `link.error` | M, S | R (code 1: U) | `u8 code, u8 detail, u16 rseq` (4 B) | See error codes below. Code 1 (version mismatch) is sent outside batches, before or instead of a handshake, and receivers must accept `link.error` 1 outside batches even though `link.error` is otherwise R (in code, `msg::isReliable()` returns true for the type, so the receiver checks the code). |
 | `0x03` | `link.log` | S | U | UTF-8 text, max 200 bytes | Teensy diagnostics, for the ESP32's web UI. |
 | `0x04` | `link.test` | M, S | U | `u32 counter, u32 reserved`, then a PRBS fill (xorshift32 seeded from the counter) to the end of the payload | Bench bring-up only (`esp32dev_linktest`). The slave enters test mode on the first one and replies with `link.test_report` plus its own full-width `link.test`; a `link.hello` ends test mode. See [Bring-up](../bring-up.md#step-3-link-test). |
@@ -27,8 +27,26 @@ Direction: M = ESP32 → Teensy, S = Teensy → ESP32. Class R = reliable (part 
 | `0x60` | `engine.stats` | S | U | see below (24 B) | `Engine::stats()`, `fifo().size()`, `buffering()`. Every 100 ms, and in the reply after `status.request`. |
 | `0x61` | `synth.status` | S | U | `u8 notes_playing, u8 effects_ok, u8 reserved[2], u32 midi_dropped, u32 settings_dropped` (12 B) | `FmSynth::notesPlaying()`, `SynthSource::effectsOk()` (0 = the effect buffers failed to allocate, so `fx.param` does nothing), `queue().dropped()`, `settings().dropped()`, full 32-bit. Sent with `engine.stats`. |
 | `0x62` | `status.request` | M | U | empty | Ask for `engine.stats` + `synth.status` now. |
+| `0x80` | `fw.begin` | M | R | `u32 size, u32 crc32` (8 B) | Starts a [firmware update](#teensy-firmware-update): silences the engine, resets the receive state. Since minor version 2. |
+| `0x81` | `fw.data` | M | R | `u32 offset`, then up to 512 image bytes | Written to the update buffer, sectors erased as reached. Offsets in order, no gaps. |
+| `0x82` | `fw.commit` | M | R | empty | Checks size, CRC and image, then installs and reboots. |
+| `0x83` | `fw.status` | S | U | `u8 state, u8 error, u16 reserved, u32 written, u32 size` (12 B) | In every reply while an update is on. State 0 idle, 1 receiving, 2 installing, 3 failed; errors in `protocol.h` (`msg::FwError`). |
 
 **Reserved: `0x70`–`0x7F`, host sims only, never on the real link.** `0x70` is `sim.clock` (M, U): 8 bytes, u64 samples at 44.1 kHz, little-endian, the master's virtual time, so the peer's simulated I2S clock follows it (`esp32_sim --virtual`).
+
+## Teensy firmware update
+
+The ESP32 can flash the Teensy: open `http://192.168.4.1/update` on its AP and drop `teensy/.pio/build/teensy41/firmware.hex`. If it goes wrong, flash over USB as usual.
+
+1. **Browser:** turns the `.hex` into the raw flash image (from `0x60000000`) and checks it carries the updater id (`msg::kFwImageId`). Firmware without it couldn't be updated this way again.
+2. **ESP32** (`esp32/src/teensy_update.cpp`): saves the image to the `storage` partition (960 KB), with its CRC. The bridge task then calls `Master::startFirmware()`, which needs the Teensy's `caps` bit 3.
+3. **Bridge:** `fw.begin`, then one 512-byte `fw.data` per reliable batch, then `fw.commit`. Settings and MIDI wait meanwhile, and a link reset fails the update.
+4. **Teensy** (`teensy/src/fw_flash.cpp`):
+   - Writes into a 3 MB buffer at `0x60400000`. Each 4 KB sector erase stops interrupts for tens of ms, so audio is silenced and READY waits; the master just retries.
+   - On `fw.commit`, checks CRC32, the Teensy 4 boot header and the id. Then it copies the buffer over the program from RAM with every interrupt off, and resets.
+5. **Done:** the ESP32 counts the next handshake as success, or fails after 60 s. `/update/status` reports each step; the page polls it.
+
+A power cut during the copy (about 1–2 s) leaves a Teensy that needs USB and the Program button.
 
 ## `synth.param` and `fx.param` ids
 

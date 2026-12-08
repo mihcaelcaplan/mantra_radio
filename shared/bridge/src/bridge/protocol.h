@@ -31,6 +31,10 @@ enum Type : uint8_t {
   kEngineStats = 0x60,   // S     U
   kSynthStatus = 0x61,   // S     U
   kStatusRequest = 0x62, // M     U
+  kFwBegin = 0x80,       // M     R  Teensy firmware update: u32 size, u32 crc32
+  kFwData = 0x81,        // M     R  u32 offset, then image bytes
+  kFwCommit = 0x82,      // M     R  empty: check the image, install, reboot
+  kFwStatus = 0x83,      // S     U  the update's state on the Teensy
   // 0x70..0x7F: host sims only, never on the real link.
   kSimClock = 0x70,      // M     U  master's virtual time (--virtual)
 };
@@ -40,13 +44,14 @@ inline bool isReliable(uint8_t type) {
   switch (type) {
     case kError: case kStreamControl: case kMidiEvent: case kEngineSource: case kEngineGain:
     case kEngineTone: case kSynthParam: case kSynthVoice: case kFxParam:
+    case kFwBegin: case kFwData: case kFwCommit:
       return true;
     default:
       return false;
   }
 }
 
-constexpr uint16_t kVersionMinor = 1;  // 1: synth.param 12 and 13 (arpeggiator)
+constexpr uint16_t kVersionMinor = 2;  // 1: synth.param 12 and 13 (arpeggiator); 2: fw.*
 
 // ---- sim.clock (8 bytes, host only): the master's virtual time in samples
 // at 44.1 kHz. A peer running on virtual time renders up to it before
@@ -178,7 +183,7 @@ inline bool decode(const Message& m, LinkTestCounters& c) {
 }
 
 // ---- link.hello (24 bytes)
-enum Caps : uint32_t { kCapStream = 1u << 0, kCapSynth = 1u << 1, kCapFx = 1u << 2 };
+enum Caps : uint32_t { kCapStream = 1u << 0, kCapSynth = 1u << 1, kCapFx = 1u << 2, kCapFwUpdate = 1u << 3 };
 struct Hello {
   uint16_t versionMinor = kVersionMinor;
   uint16_t maxPayload = kMaxPayload;
@@ -318,6 +323,78 @@ inline bool decode(const Message& m, SynthStatus& s) {
   s.midiDropped = getU32(m.body + 4);
   s.settingsDropped = getU32(m.body + 8);
   return true;
+}
+
+// ---- Teensy firmware update (fw.*), see messages.md
+//
+// fw.begin  u32 size, u32 crc32 (crc32.h over the whole image)
+// fw.data   u32 offset, then the bytes; offsets come in order, no gaps
+// fw.commit empty
+// fw.status u8 state, u8 error, u16 reserved, u32 written, u32 size (12 B)
+//
+// The image is the raw flash image from address 0x60000000, as in the .hex
+// PlatformIO builds (the upload page converts it). The Teensy accepts it
+// only if it is a Teensy 4 boot image and contains kFwImageId: firmware
+// without the updater could never be updated this way again.
+constexpr uint16_t kFwBeginSize = 8;
+constexpr uint16_t kFwDataHeader = 4;
+constexpr uint16_t kFwChunk = 512;  // data bytes per fw.data: 8 per 4 KB sector
+constexpr uint16_t kFwStatusSize = 12;
+constexpr char kFwImageId[] = "mantra-radio teensy41 fw-update v1";
+
+enum FwState : uint8_t { kFwIdle = 0, kFwReceiving = 1, kFwInstalling = 2, kFwFailed = 3 };
+enum FwError : uint8_t {
+  kFwOk = 0,
+  kFwTooBig = 1,      // size 0 or larger than the Teensy's buffer
+  kFwBadOffset = 2,   // fw.data out of order, past the size, or without fw.begin
+  kFwFlash = 3,       // erase or write failed (read back differs)
+  kFwIncomplete = 4,  // fw.commit before all bytes arrived
+  kFwBadCrc = 5,
+  kFwNotImage = 6,    // no Teensy 4 boot header, or no kFwImageId
+};
+
+inline const char* fwErrorText(uint8_t e) {
+  switch (e) {
+    case kFwOk: return "ok";
+    case kFwTooBig: return "image too big";
+    case kFwBadOffset: return "data out of order";
+    case kFwFlash: return "flash write failed";
+    case kFwIncomplete: return "image incomplete";
+    case kFwBadCrc: return "crc mismatch";
+    case kFwNotImage: return "not a mantra radio Teensy 4.1 image";
+    default: return "unknown error";
+  }
+}
+
+struct FwStatus {
+  uint8_t state = kFwIdle, error = kFwOk;
+  uint32_t written = 0, size = 0;
+};
+inline void encode(const FwStatus& s, uint8_t* b) {
+  b[0] = s.state;
+  b[1] = s.error;
+  b[2] = b[3] = 0;
+  putU32(b + 4, s.written);
+  putU32(b + 8, s.size);
+}
+inline bool decode(const Message& m, FwStatus& s) {
+  if (m.n < kFwStatusSize) return false;
+  s.state = m.body[0];
+  s.error = m.body[1];
+  s.written = getU32(m.body + 4);
+  s.size = getU32(m.body + 8);
+  return true;
+}
+
+// True if `image` looks like a Teensy 4 flash image that carries the
+// updater: FlexSPI config block tag "FCFB" at 0, IVT header at 0x1000
+// (teensy4/bootdata.c), and kFwImageId somewhere in it.
+inline bool isUpdatableImage(const uint8_t* image, uint32_t size) {
+  if (size < 0x2000 || getU32(image) != 0x42464346u || getU32(image + 0x1000) != 0x432000D1u) return false;
+  const size_t idLen = sizeof(kFwImageId) - 1;
+  for (uint32_t i = 0; i + idLen <= size; ++i)
+    if (image[i] == kFwImageId[0] && std::memcmp(image + i, kFwImageId, idLen) == 0) return true;
+  return false;
 }
 
 }  // namespace msg

@@ -51,6 +51,24 @@ class BridgePlatform {
   virtual void simClock(uint64_t samples) { (void)samples; }
 };
 
+// Where a firmware update (fw.* messages) is written: on the board a buffer
+// in the upper half of the Teensy's flash (src/fw_flash.cpp), in tests RAM.
+class FirmwareStore {
+ public:
+  static constexpr uint32_t kSector = 4096;
+  virtual ~FirmwareStore() = default;
+  virtual uint32_t capacity() const = 0;  // largest image, a multiple of kSector
+  // Erase the sector at offset (a multiple of kSector). May block for tens
+  // of ms with interrupts off on the board.
+  virtual bool eraseSector(uint32_t offset) = 0;
+  // Write into erased space and read it back. False if it reads back wrong.
+  virtual bool write(uint32_t offset, const uint8_t* data, size_t n) = 0;
+  virtual const uint8_t* data() const = 0;  // the buffer, for the checks
+  // Copy the first `size` bytes over the running program and reboot. Never
+  // returns on the board.
+  virtual void install(uint32_t size) = 0;
+};
+
 class BridgeSlave {
  public:
   static constexpr uint32_t kStatsPeriodMs = 100;
@@ -77,8 +95,17 @@ class BridgeSlave {
     uint32_t midiEvents = 0;    // posted to the synth
   };
 
+  // Delay between accepting fw.commit and installing, so the reply that
+  // acks it and says "installing" goes out first.
+  static constexpr uint32_t kInstallDelayMs = 20;
+
   BridgeSlave(bridge::SlaveTransport& link, Engine& engine, SynthSource& synth, BridgePlatform& platform,
               const char* build);
+
+  // Enables firmware updates (fw.*, caps bit kCapFwUpdate). Call before
+  // begin(). Without a store, fw.* messages get link.error 2.
+  void setFirmwareStore(FirmwareStore* store) { fw_ = store; }
+  const bridge::msg::FwStatus& firmwareStatus() const { return fwStatus_; }
 
   void begin();     // setup(): arm the first reply
   bool service();   // loop(): true if a transfer was handled
@@ -102,6 +129,8 @@ class BridgeSlave {
   void applySynthParam(const bridge::Message& m);
   void applyFxParam(const bridge::Message& m);
   void applyVoice(const bridge::Message& m);
+  void applyFirmware(const bridge::Message& m);
+  void fwFail(uint8_t error);
   void error(uint8_t code, uint8_t type);  // queued for the next batch
   void resetBatches();
   void buildReply();
@@ -138,6 +167,13 @@ class BridgeSlave {
 
   bool streaming_ = false;  // stream.control start; stop restores saved_
   Engine::Source saved_ = Engine::Source::Silence;
+
+  FirmwareStore* fw_ = nullptr;
+  bridge::msg::FwStatus fwStatus_;
+  uint32_t fwCrc_ = 0;
+  uint32_t fwErased_ = 0;  // bytes from 0 erased so far (whole sectors)
+  bool fwInstallDue_ = false;
+  uint32_t fwInstallAt_ = 0;
 
   bridge::LinkTestResponder linkTest_;
   Stats stats_;

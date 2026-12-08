@@ -55,8 +55,8 @@ Re-flash the normal build (`-e teensy41`) before step 2.
 
 Teensy not connected. Normal build (`-e esp32dev`).
 
-- [ ] **Boot log:** the monitor shows the access point line (`AP "mantra radio" up at http://192.168.4.1/`) and `VSPI master: 10000000 Hz, mode 0, SCK 18 MOSI 23 MISO 19 CS 5 READY 4`.
-- [ ] **Web page:** join the `mantra radio` Wi-Fi network and open http://192.168.4.1/.
+- [ ] **Boot log:** the monitor shows the access point line (`AP "mantra radio xxxxxx" up at http://192.168.4.1/`, where `xxxxxx` is the last three bytes of the unit's AP MAC, so units can be told apart) and `VSPI master: 10000000 Hz, mode 0, SCK 21 MOSI 23 MISO 19 CS 5 READY 18` (the pins from `pins.json`).
+- [ ] **Web page:** join the `mantra radio xxxxxx` Wi-Fi network and open http://192.168.4.1/.
 - [ ] **Status page:** open http://192.168.4.1/status. Expect `link: down`, with `transfers` and `timeouts` lines.
 - [ ] **Bluetooth:** on a phone, `mantra radio` shows up as an audio device and pairs (just-works, no PIN; an older phone that asks for a PIN gets `0000`). `/status` shows `bluetooth: connected`. Play something: `bluetooth: connected, streaming  44100 Hz`. A 48 kHz source is logged as unsupported and its audio dropped.
 - [ ] **Bridge status line:** once a second, `no peer  xfer/s 0  timeouts …  hold … (dropped …)`. Timeouts and hold drops climb: expected, there's nobody to talk to. No reboots or watchdog messages for a minute.
@@ -103,7 +103,7 @@ Flash the tone build on the ESP32 (`pio run -e esp32dev_tone -t upload`): it fee
 
 ## Step 5: synth settings over the bridge
 
-Settings go from a browser or `curl`, on the ESP32's `mantra radio` Wi-Fi network, through **example HTTP endpoints**. They're for the bench and labelled as examples in the code; they are not the final control API. Behind them, `bridge::Master::set()` coalesces settings by id (latest value wins), sends them in reliable batches of at most 256 bytes, and re-sends all of them after every handshake. The host sims exercise the same path without hardware: `esp32_sim --set NAME=V1,V2` against `teensy_sim --bridge` (see [Host simulation](host-simulation.md)).
+Settings go from a browser or `curl`, on the ESP32's `mantra radio xxxxxx` Wi-Fi network, through **example HTTP endpoints**. They're for the bench and labelled as examples in the code; they are not the final control API. Behind them, `bridge::Master::set()` coalesces settings by id (latest value wins), sends them in reliable batches of at most 256 bytes, and re-sends all of them after every handshake. The host sims exercise the same path without hardware: `esp32_sim --set NAME=V1,V2` against `teensy_sim --bridge` (see [Host simulation](host-simulation.md)).
 
 **The endpoints** (all `GET`, replies in plain text):
 

@@ -120,12 +120,67 @@ size_t Master::settingsPending() const {
   return n;
 }
 
+bool Master::startFirmware(uint32_t size, uint32_t crc, FwRead read, void* ctx) {
+  const FwPhase p = fwPhase();
+  if (p == FwPhase::Sending || p == FwPhase::Installing) return false;  // keep the running one
+  fwAcked_.store(0, std::memory_order_relaxed);
+  fwSize_ = size;
+  if (!peerHello_ || versionMismatch_) return fwFail("no Teensy linked"), false;
+  if (!(peer_.caps & msg::kCapFwUpdate))
+    return fwFail("the Teensy firmware has no updater: flash it once over USB"), false;
+  if (size == 0 || !read) return fwFail("empty image"), false;
+  fwCrc_ = crc;
+  fwRead_ = read;
+  fwCtx_ = ctx;
+  fwNext_ = fwInBatchEnd_ = 0;
+  fwBeginSent_ = fwCommitSent_ = fwCommitInBatch_ = false;
+  fwFailure_ = "";
+  fwPhase_.store(FwPhase::Sending, std::memory_order_release);
+  log("firmware update: %u bytes, crc %08x", unsigned(size), unsigned(crc));
+  return true;
+}
+
+void Master::fwFail(const char* why) {
+  fwFailure_ = why;
+  fwPhase_.store(FwPhase::Failed, std::memory_order_release);
+  log("firmware update failed: %s", why);
+}
+
+// One fw.* message per batch: begin, the data in order, then commit.
+size_t Master::buildFwBatch(uint8_t* out) {
+  MessageWriter w(out, kMaxPayload);
+  fwCommitInBatch_ = false;
+  if (!fwBeginSent_) {
+    uint8_t* b = w.reserve(msg::kFwBegin, msg::kFwBeginSize);
+    putU32(b, fwSize_);
+    putU32(b + 4, fwCrc_);
+    fwBeginSent_ = true;
+  } else if (fwNext_ < fwSize_) {
+    const uint32_t left = fwSize_ - fwNext_;
+    const uint32_t n = left < msg::kFwChunk ? left : msg::kFwChunk;
+    uint8_t* b = w.reserve(msg::kFwData, static_cast<uint16_t>(msg::kFwDataHeader + n));
+    putU32(b, fwNext_);
+    if (!fwRead_(fwNext_, b + msg::kFwDataHeader, n, fwCtx_)) {
+      fwFail("could not read the stored image");
+      return 0;
+    }
+    fwNext_ += n;
+  } else if (!fwCommitSent_) {
+    w.reserve(msg::kFwCommit, 0);
+    fwCommitSent_ = fwCommitInBatch_ = true;
+  }
+  fwInBatchEnd_ = fwNext_;
+  return w.size();
+}
+
 size_t Master::buildBatch(uint8_t* out) {
+  settingsInBatch_ = 0;
+  midiInBatchN_ = 0;
+  if (fwPhase() == FwPhase::Sending) return buildFwBatch(out);
   // flow-control.md: keep batches to ~256 bytes while streaming, so audio
   // still gets most of each frame.
   constexpr size_t kBatchCap = 256;
   MessageWriter w(out, kBatchCap);
-  settingsInBatch_ = 0;
   if (streamStartPending_) {
     const uint8_t op = msg::kStreamStart;
     if (!w.add(msg::kStreamControl, &op, 1)) return 0;
@@ -268,7 +323,11 @@ Master::Result Master::poll(double now) {
   // Settings or MIDI to deliver, or a batch waiting for its ack: now, and
   // back to back until it's acked (flow-control.md, Polling).
   drainSettings();
-  const bool dueWork = peerHello_ && !versionMismatch_ && (batchBytes_ || midiWaiting() || settingsPending() > 0);
+  if (fwPhase() == FwPhase::Installing && now - fwInstallStart_ > kFwInstallTimeoutSec)
+    fwFail("the Teensy did not come back after installing");
+  const bool fwWork = fwPhase() == FwPhase::Sending;
+  const bool dueWork =
+      peerHello_ && !versionMismatch_ && (batchBytes_ || fwWork || midiWaiting() || settingsPending() > 0);
   if (!peerHello_ || versionMismatch_) dropQueuedMidi();  // nobody to play it: drop, don't burst later
   if (!(backToBack || dueBlock || dueWork || idle)) return Result::Idle;
 
@@ -372,6 +431,15 @@ void Master::handleReply(double now, size_t sentNow) {
 
   if (batchBytes_ && rh.rack == batchSeq_) {  // acked: the next batch may go
     batchBytes_ = 0;
+    if (fwPhase() == FwPhase::Sending) {
+      fwAcked_.store(fwInBatchEnd_, std::memory_order_relaxed);
+      if (fwCommitInBatch_) {
+        fwCommitInBatch_ = false;
+        fwInstallStart_ = now;
+        fwPhase_.store(FwPhase::Installing, std::memory_order_release);
+        log("firmware update: commit acked, the Teensy is installing");
+      }
+    }
     ++stats_.batchesAcked;
     settingsAcked_ += settingsInBatch_;
     settingsInBatch_ = 0;
@@ -394,6 +462,11 @@ void Master::handleReply(double now, size_t sentNow) {
       }
       if (!peerHello_) {
         log("handshake ok, peer \"%s\" v%u.%u", peer_.build, unsigned(rh.version), unsigned(peer_.versionMinor));
+        if (fwPhase() == FwPhase::Sending) fwFail("the link reset during the upload");
+        if (fwPhase() == FwPhase::Installing) {
+          fwPhase_.store(FwPhase::Done, std::memory_order_release);
+          log("firmware update: done, the Teensy is back");
+        }
         dropQueuedMidi();  // the peer restarted: notes for its old state are stale
         midiInBatchN_ = 0;
         batchBytes_ = 0;  // a completed handshake restarts the batch count
@@ -427,6 +500,15 @@ void Master::handleReply(double now, size_t sentNow) {
         }
         midiInBatchN_ = 0;
       }
+    } else if (m.type == msg::kError && m.n >= msg::kErrorSize && m.body[0] == msg::kErrBadMessage &&
+               m.body[1] >= msg::kFwBegin && m.body[1] <= msg::kFwCommit) {
+      if (fwPhase() == FwPhase::Sending) fwFail("the Teensy firmware has no updater: flash it once over USB");
+    } else if (m.type == msg::kFwStatus) {
+      msg::FwStatus st;
+      // Also while Installing: a failed check comes in the reply that acks fw.commit.
+      const FwPhase p = fwPhase();
+      if (msg::decode(m, st) && st.state == msg::kFwFailed && (p == FwPhase::Sending || p == FwPhase::Installing))
+        fwFail(msg::fwErrorText(st.error));
     } else if (m.type == msg::kEngineStats && msg::decode(m, peerStats_)) {
       haveStats_ = true;
     } else if (m.type == msg::kLog) {

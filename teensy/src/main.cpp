@@ -16,6 +16,10 @@
 // dispatcher in lib/bridge_slave, run from loop(). `?` also prints its
 // counters.
 //
+// The ESP32 can also update this firmware (fw.* messages, its /update page):
+// the image goes to a flash buffer (src/fw_flash.cpp), is checked, copied
+// over the program, and the Teensy resets. Audio is silenced meanwhile.
+//
 // Build with -D MANTRA_METER (`pio run -e teensy41_meter`) to print, once a
 // second, the cycles each render() takes (min/avg/max, and % of the block's
 // time) and the free heap. Build with -D MANTRA_LINKTEST
@@ -31,6 +35,7 @@
 
 #include "bridge_slave.h"
 #include "engine.h"
+#include "fw_flash.h"
 #include "midi_event.h"
 #include "spi_slave.h"
 #include "synth_source.h"
@@ -101,6 +106,7 @@ class BoardPlatform : public BridgePlatform {
 static SpiSlaveTransport spiLink;
 static BoardPlatform platform;
 static BridgeSlave bridgeSlave(spiLink, engine, synth, platform, "teensy41");
+static FlashFirmwareStore fwStore;
 
 static float volume = 0.5f;
 
@@ -176,6 +182,10 @@ static void printStats() {
                 (unsigned long)b.duplicates, (unsigned long)b.resets, (unsigned long)b.audioFrames,
                 (unsigned long)b.audioDropped, (unsigned long)b.midiEvents, (unsigned long)b.busy,
                 (unsigned long)b.badMessages, (unsigned long)t.backstops, (unsigned long)t.strays);
+  const bridge::msg::FwStatus& fw = bridgeSlave.firmwareStatus();
+  if (fw.state != bridge::msg::kFwIdle)
+    Serial.printf("firmware update: state %u (%s)  %lu of %lu bytes\n", fw.state, bridge::msg::fwErrorText(fw.error),
+                  (unsigned long)fw.written, (unsigned long)fw.size);
   const bridge::msg::LinkTestCounters& k = bridgeSlave.linkTest();
   if (bridgeSlave.linkTestActive() || k.ok || k.crcErrors || k.patternErrors) printLinkTest();
 }
@@ -190,6 +200,7 @@ void setup() {
   engine.setSynth(&synth);
   setSource(Engine::Source::Synth);
   spiLink.begin();
+  bridgeSlave.setFirmwareStore(&fwStore);
   bridgeSlave.begin();  // READY up: the first reply carries link.hello
   Serial.println("mantra radio audio engine");
 #ifdef MANTRA_METER
