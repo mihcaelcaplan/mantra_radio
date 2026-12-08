@@ -14,3 +14,8 @@
 sdkconfig.*
 !sdkconfig.defaults
 .vscode/settings.json
+
+# Generated from pins.json by tools/gen_pins.py
+teensy/src/bridge_pins.h
+esp32/src/bridge_pins.h
+__pycache__/

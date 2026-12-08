@@ -4,8 +4,8 @@ The link between the ESP32 and the Teensy: Bluetooth audio, MIDI, settings and t
 
 Status: draft, revision 2, after the first implementability review. Message names follow the bridge vocabulary in the development changelog; the repo wins where the two disagree. Implementation status:
 - **Shared core** ([`shared/bridge`](../shared/bridge/README.md)): framing, CRC, parser, packing, message codecs, transports, and `bridge::Master`, the ESP32 side of the protocol, including settings (`set()`) and MIDI (`sendMidi()`).
-- **Teensy side** ([`teensy/lib/bridge_slave`](../teensy/lib/bridge_slave/README.md), `teensy/src/spi_slave.*`): builds and runs on host; not yet run on hardware.
-- **ESP32 firmware side** (`esp32/src`): builds; not yet run on hardware.
+- **Teensy side** ([`teensy/lib/bridge_slave`](../teensy/lib/bridge_slave/README.md), `teensy/src/spi_slave.*`): builds and runs on host. On the bench, the link test passes at 1–20 MHz and the tone build streams with no bad frames.
+- **ESP32 firmware side** (`esp32/src`): the SPI master and bridge task run on the bench (link test and tone build). Bluetooth A2DP not yet run on hardware.
 - **Host sims:** `esp32_sim` against `teensy_sim --bridge` or `dummy_peer`, and on macOS `esp32_live` against `teensy_live --bridge` to play the synth live through the link (see [Host simulation](host-simulation.md)).
 
 ## Shape

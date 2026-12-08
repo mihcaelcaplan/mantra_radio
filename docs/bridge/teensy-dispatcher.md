@@ -2,7 +2,7 @@
 
 Where bridge messages enter the Teensy firmware, which thread rules apply to each target, and what the bridge costs in RAM on both boards. Part of the [bridge spec](../bridge.md). The pins are in [Transport](transport.md#pins).
 
-Implemented in [`teensy/lib/bridge_slave`](../../teensy/lib/bridge_slave/README.md) (`BridgeSlave`, shared by the board and `teensy_sim --bridge`) and `teensy/src/spi_slave.*` (the LPSPI3 slave transport, not yet run on hardware).
+Implemented in [`teensy/lib/bridge_slave`](../../teensy/lib/bridge_slave/README.md) (`BridgeSlave`, shared by the board and `teensy_sim --bridge`) and `teensy/src/spi_slave.*` (the LPSPI3 slave transport).
 
 ## Context
 

@@ -1,6 +1,5 @@
 // The bridge on the ESP32: bridge::Master (shared/bridge, the same code the
-// host sim runs) over the SPI master, fed by a stand-in for A2DP.
-// Not yet run on hardware.
+// host sim runs) over the SPI master, fed by A2DP (or the tone stand-in, env esp32dev_tone).
 #include <atomic>
 #include <cmath>
 #include <cstdint>

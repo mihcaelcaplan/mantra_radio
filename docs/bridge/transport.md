@@ -70,7 +70,7 @@ class SlaveTransport {
 
 | Implementation | Master | Slave |
 |---|---|---|
-| **SPI (hardware)** | `esp32/src/esp_spi_master.{h,cpp}`: VSPI (`SPI3_HOST`), `spi_bus_initialize(..., SPI_DMA_CH_AUTO)`, 10 MHz, mode 0, CS on GPIO 5 driven per transfer by the driver, `spi_device_polling_transmit` with DMA-capable copies of the 1024-byte buffers. READY on GPIO 4 (pull-down, rising-edge interrupt to a binary semaphore): before each transfer, clear old edges, go if READY is high, else wait for the edge up to the timeout (5 ms in the firmware). Builds; not yet run on hardware. | LPSPI slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. The CS falling edge lowers READY. The CS rising edge marks the RX buffer complete. |
+| **SPI (hardware)** | `esp32/src/esp_spi_master.{h,cpp}`: VSPI (`SPI3_HOST`), `spi_bus_initialize(..., SPI_DMA_CH_AUTO)`, 10 MHz, mode 0, pins from [`pins.json`](#pins), CS driven per transfer by the driver, `spi_device_polling_transmit` with DMA-capable copies of the 1024-byte buffers. READY (pull-down, rising-edge interrupt to a binary semaphore): before each transfer, clear old edges, go if READY is high, else wait for the edge up to the timeout (5 ms in the firmware). | `teensy/src/spi_slave.{h,cpp}`: LPSPI3 slave with RX and TX DMA. `arm()` copies the reply, starts DMA and raises READY. CS edges come from LPSPI3's own interrupts, not a GPIO interrupt (the GPIO block can't see the CS pad while LPSPI3 owns it): WCF (CS fell) lowers READY, FCF (CS rose) marks the RX buffer complete. |
 | **Loopback (host, tests)** | `LoopbackLink` owns both ends. `transfer()` swaps buffers in the calling thread: deterministic, no timing. It fails like a timeout if the slave hasn't armed. | Same object. Hooks can corrupt bytes or drop transfers. A dropped transfer reaches the slave as zeros, never as nothing, so `poll()` always has an RX. |
 | **Socket (host, two processes)** | Unix domain socket. Write 1024 bytes, read 1024 bytes back. | Answers each 1024-byte read with the armed reply. READY is a 1-byte token (`0x52`) sent by `arm()`. The same contract applies, including the backstop. The lockstep keeps the one-transfer lag of real SPI. Code: `shared/bridge/host/socket_transport.*` (`SocketMaster`, `SocketSlave`). |
 
@@ -84,22 +84,27 @@ On the ESP32, a FreeRTOS task on core 1 calls `Master::poll(esp_timer time)` and
 
 ## Pins
 
-| Signal | Teensy 4.1 | ESP32 (VSPI) |
-|---|---|---|
-| SCK | 27 (SCK1) | 18 |
-| MOSI | 26 (MOSI1) | 23 |
-| MISO | 1 (MISO1, alternate pin) | 19 |
-| CS | 0 (CS1, alternate pin) | 5 |
-| READY | any free GPIO, e.g. 2 | any input, e.g. 4 |
-| GND | GND | GND |
+Set in [`pins.json`](../../pins.json) at the repo root. Both PlatformIO projects run `tools/pio_gen_pins.py` before every build, which turns it into `src/bridge_pins.h` for each firmware and stops the build if the wiring can't work. Run `python3 tools/gen_pins.py` to refresh this table and the one in [Bring-up](../bring-up.md).
+
+<!-- pins:begin -->
+| Signal | Teensy 4.1 pin | ESP32 pin | Direction |
+|---|---|---|---|
+| SCK | 27 | 21 | ESP32 → Teensy |
+| MOSI | 39 | 23 | ESP32 → Teensy |
+| MISO | 26 | 19 | Teensy → ESP32 |
+| CS | 38 | 5 | ESP32 → Teensy |
+| READY | 25 | 18 | Teensy → ESP32 |
+| GND | GND | GND | |
+<!-- pins:end -->
 
 - **Why `SPI1` (LPSPI3):** the audio shield's SD slot already sits on `SPI` pins 10–13.
-- **Pin mux:** MISO1 = 1 and CS1 = 0 are the alternate pins (the defaults are 39 and 38), so the mux has to be set. Pins 0 and 1 are also `Serial1` RX/TX. That's fine while `Serial1` is unused.
+- **Teensy pins are fixed by the hardware:** SCK must be 27 and CS 0 or 38. One data line must be on 26 (the SOUT pad) and the other on 1 or 39 (the SIN pad). `CFGR1.PINCFG` picks which pad is the input, and the generator works it out from which of MOSI and MISO is on 26. READY can be any free pin. The generator rejects anything else, and audio shield pins.
+- **ESP32 pins are free:** the GPIO matrix routes VSPI to any GPIO, except 34–39 (inputs only) for the outputs. Pins other than VSPI's own (SCK 18, MOSI 23, MISO 19, CS 5) cap the full-duplex clock at 26.67 MHz. `BRIDGE_PINS_IOMUX` in the generated header says which case applies.
 - **Voltage:** both boards run at 3.3 V, so no level shifting is needed.
 
 ### SPI mode
 
-SPI mode: 0 (CPOL 0, CPHA 0) for now, set in `teensy/src/spi_slave.h` (`kCpol`/`kCpha`) and in the ESP32 master's `spi_device_interface_config_t.mode`. Both ends must always match.
+SPI mode: 0 (CPOL 0, CPHA 0) for now, set in `teensy/src/spi_slave.h` (`kCpol`/`kCpha`) and in the ESP32 master's `spi_device_interface_config_t.mode`. Both ends must always match. Mode 0 passed the bench link test at 1, 5, 10 and 20 MHz with no errors on either side, so the questions below are for if that changes.
 
 Bench question: an LPSPI slave with CPHA 0 must have its first MISO bit on the line before the first SCK edge, and some slaves only manage that cleanly at the start of a CS window, with 1024 bytes per CS. If the first byte of replies comes back shifted, or the CRC fails on every reply, try mode 1 on both sides. See [Open questions](open-questions.md).
 

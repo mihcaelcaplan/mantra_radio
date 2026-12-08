@@ -8,15 +8,21 @@ You'll need: the Teensy 4.1 with the audio shield and headphones or speakers, an
 
 Both boards run at 3.3 V logic, so no level shifting is needed. The Teensy 4.1's pins are **not** 5 V tolerant: never connect a 5 V pin to a signal.
 
-| Signal | Teensy 4.1 pin | ESP32 pin | Direction | Notes |
-|---|---|---|---|---|
-| SCK | 27 (SCK1) | 18 | ESP32 → Teensy | |
-| MOSI | 26 (MOSI1) | 23 | ESP32 → Teensy | |
-| MISO | 1 (MISO1, alternate pin) | 19 | Teensy → ESP32 | Also `Serial1` TX: leave `Serial1` unused |
-| CS | 0 (CS1, alternate pin) | 5 | ESP32 → Teensy | Also `Serial1` RX. Pulled up on the Teensy |
-| READY | 2 | 4 | Teensy → ESP32 | Pulled down on the ESP32, so it reads low with the Teensy off |
-| GND | GND | GND | | Required: the two boards share no ground otherwise |
+The wiring lives in [`pins.json`](../pins.json) at the repo root. Both firmwares take their pins from it at build time, and the table below is generated from it (`python3 tools/gen_pins.py`):
 
+<!-- pins:begin -->
+| Signal | Teensy 4.1 pin | ESP32 pin | Direction |
+|---|---|---|---|
+| SCK | 27 | 21 | ESP32 → Teensy |
+| MOSI | 39 | 23 | ESP32 → Teensy |
+| MISO | 26 | 19 | Teensy → ESP32 |
+| CS | 38 | 5 | ESP32 → Teensy |
+| READY | 25 | 18 | Teensy → ESP32 |
+| GND | GND | GND | |
+<!-- pins:end -->
+
+- GND is required: the two boards share no ground otherwise.
+- CS is pulled up on the Teensy. READY is pulled down on the ESP32, so it reads low with the Teensy off.
 - Power each board from its own USB cable. Don't connect 3V3 or 5V/VIN between the boards.
 - Why these pins and the SPI mode: see [bridge transport](bridge/transport.md#pins).
 
@@ -47,7 +53,7 @@ ESP32 not connected (or not powered).
 - [ ] **Synth out:** press `f`, then play notes over USB MIDI (keyboard or DAW; the Teensy shows up as a MIDI device). Try CC 91 (reverb), 93 (chorus) and 94 (delay) and hear each effect.
 - [ ] **Meter (meter build):** with the synth playing a chord and all three effects on, read the `meter:` line, e.g. `meter: render min … avg … max … us = avg …% max …% of 2901 us … heap free …`. Record avg % and max %. Pass: max under about 70% of the block.
 - [ ] **Effect reset spike:** switch to tone (`t`) for a second, then back to synth (`f`) while playing. Record the `max` us of the next `meter:` line: the effect buffers are cleared in that block.
-- [ ] **Bridge idle:** `?` shows `bridge waiting  transfers 0`. On a scope, READY (Teensy pin 2) is high.
+- [ ] **Bridge idle:** `?` shows `bridge waiting  transfers 0`. On a scope, READY (Teensy pin 25) is high.
 
 Re-flash the normal build (`-e teensy41`) before step 2.
 

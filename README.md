@@ -15,6 +15,7 @@ Monorepo for the mantra radio hardware: a Teensy 4.1 that makes and plays the so
 | `teensy/host/` | Host build of the Teensy code: unit tests and `teensy_sim` | [Host simulation](docs/host-simulation.md) |
 | `esp32/` | ESP32 (classic), ESP-IDF: Bluetooth audio in, WiFi (phase 2). PlatformIO project. | `esp32/src/main.c` |
 | `shared/bridge/` | Bridge core shared by both firmwares and the host build | [shared/bridge/README.md](shared/bridge/README.md) |
+| `pins.json`, `tools/` | The bridge wiring between the boards, and the script that turns it into each firmware's `bridge_pins.h` (run before every build) | [Bridge pins](docs/bridge/transport.md#pins) |
 | `docs/` | Design docs | Below |
 
 Build and flash each firmware from inside its folder:

@@ -1,0 +1,9 @@
+{
+  "bridge": {
+    "sck":   { "teensy": 27, "esp32": 21 },
+    "mosi":  { "teensy": 39, "esp32": 23 },
+    "miso":  { "teensy": 26, "esp32": 19 },
+    "cs":    { "teensy": 38, "esp32": 5 },
+    "ready": { "teensy": 25, "esp32": 18 }
+  }
+}

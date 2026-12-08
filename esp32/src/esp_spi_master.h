@@ -1,11 +1,11 @@
 // bridge::MasterTransport on the ESP32's SPI master (VSPI) with DMA, and the
 // READY line from the Teensy on a GPIO interrupt (docs/bridge/transport.md).
-// Not yet run on hardware.
 #pragma once
 
 #include <cstdint>
 
 #include "bridge/transport.h"
+#include "bridge_pins.h"  // generated from pins.json
 #include "driver/spi_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -13,8 +13,8 @@
 class EspSpiMaster : public bridge::MasterTransport {
  public:
   struct Pins {
-    int sck = 18, mosi = 23, miso = 19, cs = 5;  // VSPI defaults
-    int ready = 4;                                // from the Teensy, active high
+    int sck = BRIDGE_PIN_SCK, mosi = BRIDGE_PIN_MOSI, miso = BRIDGE_PIN_MISO, cs = BRIDGE_PIN_CS;
+    int ready = BRIDGE_PIN_READY;  // from the Teensy, active high
   };
   static constexpr int kClockHz = 10 * 1000 * 1000;  // see open-questions.md: bench-test the ceiling
 #ifdef BRIDGE_SPI_MODE
