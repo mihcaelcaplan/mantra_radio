@@ -6,6 +6,8 @@
 #   make run      real time, smooth audio, 10 s; BURST=60 for A2DP-like bursts
 #   make live     (macOS) play the Teensy synth live through the bridge:
 #                 teensy_live --bridge in the background, esp32_live's window
+#   make web      (macOS) the same through the ESP32's synth web page:
+#                 teensy_live --bridge, web_live; open http://localhost:8080/synth
 
 CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra
@@ -41,6 +43,13 @@ build/esp32_live: live.mm $(TEENSY_HOST)/synth_window.mm $(TEENSY_HOST)/synth_wi
 	$(CXX) $(CPPFLAGS) -I$(MIDI) -I$(TEENSY_HOST) $(CXXFLAGS) -fobjc-arc -pthread -o $@ live.mm \
 	  $(TEENSY_HOST)/synth_window.mm $(BRIDGE_SRC) -framework Cocoa
 
+# The ESP32's synth page (../src/web/synth.html) on host, through the
+# firmware's own command handler. Plain C++ (the page needs a browser).
+WEB_SRC  := ../src/web_synth_cmd.cpp
+build/web_live: web_live.cpp $(WEB_SRC) ../src/web_synth_cmd.h $(BRIDGE_SRC) $(BRIDGE_HDR) | build
+	$(CXX) $(CPPFLAGS) -I../src -DWEB_PAGE='"$(abspath ../src/web/synth.html)"' $(CXXFLAGS) $(SAN) -pthread \
+	  -o $@ web_live.cpp $(WEB_SRC) $(BRIDGE_SRC)
+
 build/dummy_peer: dummy_peer.cpp $(ENGINE)/engine.cpp $(BRIDGE_SRC) $(BRIDGE_HDR) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SAN) -pthread -o $@ dummy_peer.cpp $(ENGINE)/engine.cpp $(BRIDGE_SRC)
 
@@ -65,10 +74,17 @@ live: build/esp32_live
 	$(TEENSY_HOST)/build/teensy_live --bridge $(SOCK) & tpid=$$!; \
 	sleep 0.3; ./build/esp32_live --sock $(SOCK); kill $$tpid; wait $$tpid
 
+# The Teensy side in the background, web_live in front; Ctrl-C stops both.
+PORT     ?= 8080
+web: build/web_live
+	$(MAKE) -C $(TEENSY_HOST) build/teensy_live
+	$(TEENSY_HOST)/build/teensy_live --bridge $(SOCK) & tpid=$$!; trap "kill $$tpid" EXIT; \
+	sleep 0.3; ./build/web_live --sock $(SOCK) --port $(PORT)
+
 build:
 	mkdir -p build
 
 clean:
 	rm -rf build
 
-.PHONY: all check e2e run live clean
+.PHONY: all check e2e run live web clean

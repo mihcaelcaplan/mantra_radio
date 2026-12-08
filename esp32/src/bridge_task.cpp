@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "teensy_update.h"
+#include "web_synth.h"
 
 namespace {
 
@@ -262,7 +263,8 @@ esp_err_t handleStatus(httpd_req_t* req) {
 
 }  // namespace
 
-// Called by main.c's start_http(). Example endpoints: see above.
+// Called by main.c's start_http(). Example endpoints: see above; and the
+// synth test page (web_synth.h), on the same httpd task.
 extern "C" void bridge_register_http(httpd_handle_t server) {
   static httpd_uri_t set = {};
   set.uri = "/set";
@@ -274,6 +276,7 @@ extern "C" void bridge_register_http(httpd_handle_t server) {
   status.handler = handleStatus;
   httpd_register_uri_handler(server, &set);
   httpd_register_uri_handler(server, &status);
+  web_synth::registerHttp(server, &gMaster);  // /synth: the synth test page
 }
 
 extern "C" void bridge_start(void) {

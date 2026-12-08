@@ -100,6 +100,19 @@ esp32/host/build/esp32_live --sock /tmp/mr.sock
 - **What it doesn't:** on the real hardware a MIDI keyboard plugs into the Teensy's USB, not the ESP32. Notes over the bridge here stand in for the ESP32's own generative MIDI (phase 2). The sliders take the path the phone or web settings will take.
 - **Restarts:** `esp32_live` waits for the Teensy side and reconnects if it restarts; a restarted Teensy gets every setting again (`errors.md`: peer reset).
 
+### In a browser: the ESP32's synth page
+
+The same window as a web page, served by the ESP32 at `http://192.168.4.1/synth` (join its "mantra radio xxxxxx" Wi-Fi). It works from a phone too: the page has a touch piano alongside the computer-keyboard keys.
+
+```sh
+make -C esp32/host web          # teensy_live --bridge + web_live; open http://localhost:8080/synth
+```
+
+- **Page:** `esp32/src/web/synth.html`, embedded in the firmware. Same sliders, ranges and values as `synth_window.mm`, plus a `source` choice (it starts on synth, as `esp32_live` does; `stream` goes back to Bluetooth). Opening the page sends every setting once.
+- **Link:** a WebSocket at `/synth/ws`, one text command per frame: `set NAME V1,V2,..` (the names `/set` takes, `bridge/settings_text.h`), `on NOTE VEL`, `off NOTE`, `cc NUM VAL`, and `?` for the status line. `esp32/src/web_synth_cmd.cpp` handles them on the httpd task, the single producer for `Master::set()` and `sendMidi()`.
+- **`web_live`:** a small HTTP + WebSocket server standing in for `esp_http_server`, running that same command handler against the real `Master`. It reads the page from disk on every request, so edits show on reload. `--any` listens on every interface, to try the page from a phone.
+- **Firmware config:** the page needs `CONFIG_HTTPD_WS_SUPPORT` (in `sdkconfig.defaults`). An older generated `sdkconfig.esp32dev` doesn't have it: delete it and rebuild.
+
 ## ESP32 sim against teensy_sim
 
 The two firmwares' host builds, talking the bridge protocol over a Unix socket. Start the Teensy end first; it listens, and `esp32_sim` connects:

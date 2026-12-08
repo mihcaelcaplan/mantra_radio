@@ -21,3 +21,6 @@ CONFIG_BT_SSP_ENABLED=y
 # WiFi AP + Classic A2DP share the radio: software coexistence (the IDF
 # default with both on; stated here so it can't silently change).
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# WebSocket for the synth test page (src/web_synth.cpp, GET /synth).
+CONFIG_HTTPD_WS_SUPPORT=y

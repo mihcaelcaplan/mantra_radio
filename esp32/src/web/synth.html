@@ -1,0 +1,425 @@
+<!doctype html>
+<!--
+  The synth test page: the macOS synth window (teensy/host/synth_window.mm)
+  in a browser, playing the Teensy over the bridge. Served by the ESP32 at
+  /synth (esp32/src/web_synth.cpp) and on host by esp32/host/web_live.
+
+  The same sliders, ranges and wire values as the Mac window; settings go
+  out by name as the /set endpoint's (shared/bridge/src/bridge/settings_text.h),
+  one command per WebSocket text frame (esp32/src/web_synth_cmd.h).
+  Keys by position, as the Mac window's: a w s e d f t g y h u j k o l p ; '
+  play C up to F, z/x octave, c/v velocity, space all notes off. Or touch
+  the piano.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mantra radio: synth</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --dim: #6e6e73; --bg: #f5f5f7; --panel: #fff; --line: #d2d2d7;
+          --accent: #0a66d8; --key: #fff; --black: #222; --on: #8bb8f0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f5f5f7; --dim: #98989d; --bg: #1c1c1e; --panel: #2c2c2e; --line: #3a3a3c;
+            --accent: #4c9dff; --key: #e8e8ea; --black: #111; --on: #4c9dff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 13px/1.35 -apple-system, system-ui, sans-serif; color: var(--fg);
+         background: var(--bg); max-width: 760px; margin-inline: auto; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+  #status { color: var(--dim); min-height: 1.4em; overflow-wrap: anywhere; }
+  #status.bad { color: #d70015; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: 8px 0; }
+  .bar button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line);
+                background: var(--panel); color: var(--fg); touch-action: manipulation; }
+  #piano { position: relative; height: 140px; margin: 6px 0 4px; user-select: none; -webkit-user-select: none;
+           touch-action: none; }
+  .k { position: absolute; top: 0; border: 1px solid var(--line); border-radius: 0 0 5px 5px; }
+  .k.w { background: var(--key); height: 100%; z-index: 1; }
+  .k.b { background: var(--black); height: 60%; z-index: 2; border-color: var(--black); }
+  .k.on { background: var(--on); }
+  .k span { position: absolute; bottom: 6px; width: 100%; text-align: center; font-size: 11px; color: #888;
+            pointer-events: none; }
+  .help { color: var(--dim); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 28px; margin-top: 10px; }
+  @media (max-width: 640px) { .cols { grid-template-columns: 1fr; } }
+  h2 { font-size: 12.5px; margin: 12px 0 2px; }
+  .row { display: grid; grid-template-columns: 74px 1fr 84px; gap: 8px; align-items: center; min-height: 26px; }
+  .row label.name { text-align: right; }
+  .row input[type=range] { width: 100%; margin: 0; }
+  .row .ro { font-variant-numeric: tabular-nums; }
+  .row.check { grid-template-columns: 74px 1fr; }
+  .row.check label { grid-column: 2; }
+</style>
+</head>
+<body>
+<h1>Teensy synth</h1>
+<div id="status" class="mono">connecting...</div>
+
+<div id="piano" aria-label="piano"></div>
+<div class="bar">
+  <span>octave <b id="oct">4</b></span>
+  <button data-act="octDown">&minus;</button><button data-act="octUp">+</button>
+  <span>velocity <b id="vel">100</b></span>
+  <button data-act="velDown">&minus;</button><button data-act="velUp">+</button>
+  <button data-act="panic">all notes off</button>
+</div>
+<div class="help mono">keys: a w s e d f t g y h u j k o l p ; '  (w e  t y u  o p = black keys)
+  &nbsp; z/x octave &nbsp; c/v velocity &nbsp; space all notes off</div>
+
+<div class="cols"><div id="left"></div><div id="right"></div></div>
+
+<script>
+"use strict";
+
+// ---- Sound settings: what the sliders hold (synth_window.mm's Sound).
+const s = {
+  adsrOn: false,  // off: the voice's own envelopes
+  attack: 0.01, decay: 0.3, sustain: 0.7, release: 0.5,
+  cutoff: 19000, resonance: 0,  // 19 kHz: filter off
+  brightness: 0.5,              // 0.5: the voice as programmed
+  tune: 0,
+  algorithm: 0,  // 0: the voice's own (sent as -1)
+  feedback: -1,  // -1: the voice's own
+  glide: 0,
+  mono: false,
+  lfoRate: 5, vibrato: 0, tremolo: 0,  // one LFO: shared rate
+  chorusRate: 0.8, chorusDepth: 0,
+  tempo: 120,  // arpeggiator and delay sync
+  delaySync: true,
+  delayTime: 0.375, delayLeft: 3, delayRight: 4,
+  delayFeedback: 0.35, delayLevel: 0,
+  reverbSize: 0.7, reverbLevel: 0,
+  volume: 0.5,
+  source: 2,  // synth, as esp32_live sets it (stream: the Bluetooth audio)
+  arpOn: false, arpLatch: false,
+  arpMode: 0,  // wire order, kArpModeNames
+  arpRate: 2,  // index into ARP_STEPS: 1/16
+  arpOctaves: 1, arpGate: 0.5,
+};
+
+// Arpeggiator rates, fastest first: step length in 16ths, and its name.
+const ARP_STEPS = [0.5, 2 / 3, 1, 4 / 3, 2, 8 / 3, 4];
+const ARP_RATE_NAMES = ["1/32", "1/16 T", "1/16", "1/8 T", "1/8", "1/4 T", "1/4"];
+const ARP_MODE_NAMES = ["up", "down", "up-down", "random", "as played"];
+const SOURCE_NAMES = ["silence", "tone", "synth", "stream"];
+
+// One message per group: [name, values] for "set NAME V1,V2,...".
+const groups = {
+  adsr: () => s.adsrOn ? ["adsr", [s.attack, s.decay, s.sustain, s.release]] : ["clearadsr", []],
+  filter: () => ["filter", [s.cutoff, s.resonance]],
+  brightness: () => ["brightness", [s.brightness]],
+  tune: () => ["tune", [s.tune]],
+  algorithm: () => ["algorithm", [s.algorithm < 1 ? -1 : s.algorithm]],
+  feedback: () => ["feedback", [s.feedback]],
+  glide: () => ["glide", [s.glide]],
+  mono: () => ["mono", [s.mono ? 1 : 0]],
+  vibrato: () => ["vibrato", [s.lfoRate, s.vibrato]],
+  tremolo: () => ["tremolo", [s.lfoRate, s.tremolo]],
+  chorus: () => ["chorus", [s.chorusRate, s.chorusDepth]],
+  delay: () => s.delaySync ? ["delaysync", [s.delayLeft, s.delayRight, s.delayFeedback, s.delayLevel]]
+                           : ["delay", [s.delayTime, s.delayFeedback, s.delayLevel]],
+  reverb: () => ["reverb", [s.reverbSize, s.reverbLevel]],
+  volume: () => ["gain", [s.volume]],
+  source: () => ["source", [SOURCE_NAMES[s.source]]],
+  tempo: () => ["tempo", [s.tempo]],
+  arp: () => ["arp", [s.arpOn ? s.arpMode : -1, ARP_STEPS[s.arpRate], s.arpOctaves, s.arpGate]],
+  arplatch: () => ["arplatch", [s.arpLatch ? 1 : 0]],
+};
+// The ESP32's "busy NAME" reply names a message: back to its group.
+const groupOfName = { clearadsr: "adsr", delaysync: "delay", gain: "volume" };
+
+// Set when a control moves, cleared once sent; "busy" sets it again. Sent
+// at most every 20 ms, so a fast drag can't flood the link or lose its
+// final value (the Mac window's dirty bits).
+const dirty = new Set();
+const num = v => String(+v.toPrecision(6));
+
+function flushSettings() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 1024) return;
+  for (const g of dirty) {
+    const [name, vals] = groups[g]();
+    ws.send(vals.length ? `set ${name} ${vals.map(v => typeof v === "number" ? num(v) : v).join(",")}`
+                        : `set ${name}`);
+  }
+  dirty.clear();
+}
+
+// ---- Controls: rows of sliders, checkboxes and choices (synth_window.mm's tables).
+// fmt: [decimals, unit, signed]
+const slider = (name, g, key, min, max, fmt, o = {}) => ({ name, g, key, min, max, fmt, ...o });
+const checkbox = (name, g, key) => ({ name, g, key, flag: true });
+const choice = (name, g, key, names) => ({ name, g, key, min: 0, max: names.length - 1, step: 1, names });
+const header = name => ({ header: name });
+
+const LEFT = [
+  header("Envelope (carriers)"),
+  checkbox("own ADSR (off: the voice's)", "adsr", "adsrOn"),
+  slider("attack", "adsr", "attack", 0.002, 4, [3, "s"], { log: true }),
+  slider("decay", "adsr", "decay", 0.01, 6, [2, "s"], { log: true }),
+  slider("sustain", "adsr", "sustain", 0, 1, [2]),
+  slider("release", "adsr", "release", 0.01, 8, [2, "s"], { log: true }),
+  header("Filter (24 dB/oct low-pass)"),
+  slider("cutoff", "filter", "cutoff", 40, 19000, [0, "Hz"], { log: true, atMax: "off" }),
+  slider("resonance", "filter", "resonance", 0, 1, [2]),
+  header("Tone"),
+  slider("brightness", "brightness", "brightness", 0, 1, [2]),
+  slider("tune", "tune", "tune", -12, 12, [2, "st", true]),
+  slider("algorithm", "algorithm", "algorithm", 0, 32, [0], { step: 1, atMin: "voice" }),
+  slider("feedback", "feedback", "feedback", -1, 7, [0], { step: 1, atMin: "voice" }),
+  slider("glide", "glide", "glide", 0, 2, [2, "s/oct"], { atMin: "off" }),
+  checkbox("mono", "mono", "mono"),
+  header("Arpeggiator"),
+  checkbox("on (press keys again after switching)", "arp", "arpOn"),
+  checkbox("latch (keeps going after release)", "arplatch", "arpLatch"),
+  choice("mode", "arp", "arpMode", ARP_MODE_NAMES),
+  choice("rate", "arp", "arpRate", ARP_RATE_NAMES),
+  slider("octaves", "arp", "arpOctaves", 1, 4, [0], { step: 1 }),
+  slider("gate", "arp", "arpGate", 0.05, 1, [2]),
+  slider("tempo", "tempo", "tempo", 40, 240, [0, "bpm"], { step: 1 }),
+];
+const RIGHT = [
+  header("LFO (vibrato and tremolo share it)"),
+  slider("rate", "vibrato", "lfoRate", 0.1, 20, [2, "Hz"], { log: true, also: "tremolo" }),
+  slider("vibrato", "vibrato", "vibrato", 0, 1, [2], { atMin: "off" }),
+  slider("tremolo", "tremolo", "tremolo", 0, 1, [2], { atMin: "off" }),
+  header("Chorus"),
+  slider("rate", "chorus", "chorusRate", 0.05, 5, [2, "Hz"], { log: true }),
+  slider("depth", "chorus", "chorusDepth", 0, 1, [2], { atMin: "off" }),
+  header("Delay"),
+  checkbox("sync to the arp tempo (off: time)", "delay", "delaySync"),
+  slider("time", "delay", "delayTime", 0.01, 1.5, [3, "s"], { log: true }),
+  slider("left", "delay", "delayLeft", 1, 16, [0, "/16"], { step: 1 }),
+  slider("right", "delay", "delayRight", 1, 16, [0, "/16"], { step: 1 }),
+  slider("feedback", "delay", "delayFeedback", 0, 0.95, [2]),
+  slider("level", "delay", "delayLevel", 0, 1, [2], { atMin: "off" }),
+  header("Reverb"),
+  slider("size", "reverb", "reverbSize", 0, 1, [2]),
+  slider("level", "reverb", "reverbLevel", 0, 1, [2], { atMin: "off" }),
+  header("Output"),
+  slider("volume", "volume", "volume", 0, 1, [2]),
+  choice("source", "source", "source", SOURCE_NAMES),
+];
+
+// Slider travel 0..1 <-> value.
+const TRAVEL = 1000;
+function toValue(c, t) {
+  let v = c.log ? c.min * Math.pow(c.max / c.min, t) : c.min + t * (c.max - c.min);
+  if (c.step) v = Math.round(v / c.step) * c.step;
+  return v;
+}
+const toTravel = (c, v) => c.log ? Math.log(v / c.min) / Math.log(c.max / c.min) : (v - c.min) / (c.max - c.min);
+
+function readout(c) {
+  const v = s[c.key];
+  if (c.names) return c.names[v];
+  const eps = (c.max - c.min) * 1e-4;
+  if (c.atMin && v <= c.min + eps) return c.atMin;
+  if (c.atMax && v >= c.max - eps) return c.atMax;
+  const [dec, unit, signed] = c.fmt;
+  const t = v.toFixed(dec);
+  return (signed && v >= 0 ? "+" : "") + t + (unit ? " " + unit : "");
+}
+
+function changed(c) {
+  dirty.add(c.g);
+  if (c.also) dirty.add(c.also);
+}
+
+function buildColumn(el, rows) {
+  for (const c of rows) {
+    if (c.header) {
+      el.insertAdjacentHTML("beforeend", `<h2>${c.header}</h2>`);
+      continue;
+    }
+    const row = document.createElement("div");
+    if (c.flag) {
+      row.className = "row check";
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = s[c.key];
+      box.addEventListener("change", () => { s[c.key] = box.checked; changed(c); });
+      label.append(box, " " + c.name);
+      row.append(label);
+    } else {
+      row.className = "row";
+      const name = document.createElement("label");
+      name.className = "name";
+      name.textContent = c.name;
+      const range = document.createElement("input");
+      range.type = "range";
+      range.min = 0;
+      range.max = TRAVEL;
+      range.value = Math.round(toTravel(c, s[c.key]) * TRAVEL);
+      const ro = document.createElement("span");
+      ro.className = "ro mono";
+      ro.textContent = readout(c);
+      range.addEventListener("input", () => {
+        s[c.key] = toValue(c, range.value / TRAVEL);
+        ro.textContent = readout(c);
+        changed(c);
+      });
+      row.append(name, range, ro);
+    }
+    el.append(row);
+  }
+}
+buildColumn(document.getElementById("left"), LEFT);
+buildColumn(document.getElementById("right"), RIGHT);
+
+// ---- Playing: notes from the computer keyboard and the on-screen piano.
+
+const KEY_CODES = ["KeyA", "KeyW", "KeyS", "KeyE", "KeyD", "KeyF", "KeyT", "KeyG", "KeyY", "KeyH",
+                   "KeyU", "KeyJ", "KeyK", "KeyO", "KeyL", "KeyP", "Semicolon", "Quote"];
+const KEY_LABELS = ["a", "w", "s", "e", "d", "f", "t", "g", "y", "h", "u", "j", "k", "o", "l", "p", ";", "'"];
+const KEYS = KEY_CODES.length;  // 18: C up to the F an octave and a half above
+const player = { octave: 4, velocity: 100 };  // C4 = MIDI 60 on the a key
+
+function send(text) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(text);
+}
+
+// Holders per piano key (computer key, pointers), for the key's highlight.
+const holders = new Array(KEYS).fill(0);
+function light(i, d) {
+  holders[i] += d;
+  pianoKeys[i].classList.toggle("on", holders[i] > 0);
+}
+
+// What each computer key and pointer is holding: { slot, note }. The note
+// it started, even if the octave changed since.
+const heldKeys = new Map(), heldPointers = new Map();
+
+function startNote(map, id, slot) {
+  if (map.has(id)) return;
+  const n = 12 * (player.octave + 1) + slot;
+  if (n > 127) return;
+  map.set(id, { slot, note: n });
+  light(slot, +1);
+  send(`on ${n} ${player.velocity}`);
+}
+function stopNote(map, id) {
+  const h = map.get(id);
+  if (!h) return;
+  map.delete(id);
+  light(h.slot, -1);
+  send(`off ${h.note}`);
+}
+function releaseAll() {
+  for (const id of [...heldKeys.keys()]) stopNote(heldKeys, id);
+  for (const id of [...heldPointers.keys()]) stopNote(heldPointers, id);
+}
+
+const actions = {
+  octDown: () => { player.octave = Math.max(0, player.octave - 1); },
+  octUp: () => { player.octave = Math.min(8, player.octave + 1); },
+  velDown: () => { player.velocity = player.velocity > 20 ? player.velocity - 20 : 1; },
+  velUp: () => { player.velocity = player.velocity < 107 ? player.velocity + 20 : 127; },
+  panic: () => { releaseAll(); send("cc 123 0"); },  // all notes off (and the arpeggiator's)
+};
+function act(name) {
+  actions[name]();
+  document.getElementById("oct").textContent = player.octave;
+  document.getElementById("vel").textContent = player.velocity;
+}
+for (const b of document.querySelectorAll("[data-act]")) b.addEventListener("click", () => act(b.dataset.act));
+
+const ACTION_KEYS = { KeyZ: "octDown", KeyX: "octUp", KeyC: "velDown", KeyV: "velUp", Space: "panic" };
+// Capture phase, before a focused control sees it: keys always play, as
+// the Mac window's controls refuse focus (space must not toggle a checkbox).
+window.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const slot = KEY_CODES.indexOf(e.code);
+  if (slot >= 0) {
+    e.preventDefault();
+    if (!e.repeat) startNote(heldKeys, e.code, slot);  // a held key is already sounding
+  } else if (ACTION_KEYS[e.code]) {
+    e.preventDefault();
+    if (!e.repeat) act(ACTION_KEYS[e.code]);
+  }
+}, true);
+window.addEventListener("keyup", e => stopNote(heldKeys, e.code), true);
+// Key-ups go elsewhere once the page loses focus: let go of everything.
+window.addEventListener("blur", releaseAll);
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+window.addEventListener("pagehide", releaseAll);
+
+// The piano: the 18 computer-keyboard notes, laid out as keys.
+const piano = document.getElementById("piano");
+const BLACK = [1, 3, 6, 8, 10];
+const whites = [...Array(KEYS).keys()].filter(i => !BLACK.includes(i % 12));
+const pianoKeys = [];
+{
+  const ww = 100 / whites.length;
+  let w = 0;
+  for (let i = 0; i < KEYS; ++i) {
+    const k = document.createElement("div");
+    const black = BLACK.includes(i % 12);
+    k.className = "k " + (black ? "b" : "w");
+    k.style.left = (black ? w * ww - ww * 0.3 : w * ww) + "%";
+    k.style.width = (black ? ww * 0.6 : ww) + "%";
+    k.innerHTML = `<span>${KEY_LABELS[i]}</span>`;
+    k.dataset.slot = i;
+    if (!black) ++w;
+    piano.append(k);
+    pianoKeys.push(k);
+  }
+}
+// Pointers: one note each, sliding from key to key (glissando).
+function slotAt(e) {
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  return el && el.dataset && el.dataset.slot !== undefined ? +el.dataset.slot : -1;
+}
+piano.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  piano.setPointerCapture(e.pointerId);
+  const slot = slotAt(e);
+  if (slot >= 0) startNote(heldPointers, e.pointerId, slot);
+});
+piano.addEventListener("pointermove", e => {
+  if (!piano.hasPointerCapture(e.pointerId)) return;
+  const slot = slotAt(e), h = heldPointers.get(e.pointerId);
+  if (h && h.slot === slot) return;
+  stopNote(heldPointers, e.pointerId);
+  if (slot >= 0) startNote(heldPointers, e.pointerId, slot);
+});
+for (const ev of ["pointerup", "pointercancel"]) piano.addEventListener(ev, e => stopNote(heldPointers, e.pointerId));
+
+// ---- The WebSocket to the ESP32 (or web_live on host).
+
+const statusEl = document.getElementById("status");
+let ws = null;
+function setStatus(text, bad) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("bad", !!bad);
+}
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/synth/ws`);
+  ws.onopen = () => {
+    for (const g in groups) dirty.add(g);  // every setting, as the Mac window at startup
+    flushSettings();
+    send("?");
+  };
+  ws.onmessage = e => {
+    const m = e.data;
+    if (m.startsWith("status ")) setStatus(m.slice(7), /MISMATCH|not running|no Teensy/.test(m));
+    else if (m.startsWith("busy ")) { const n = m.slice(5); dirty.add(groupOfName[n] || n); }
+    else if (m === "drop") console.warn("note dropped: queue full or link down");
+    else console.warn(m);
+  };
+  ws.onclose = () => {
+    releaseAll();
+    setStatus("page: not connected to the ESP32, retrying...", true);
+    setTimeout(connect, 1000);
+  };
+}
+connect();
+
+setInterval(flushSettings, 20);  // retries settings the ESP32 had no room for
+setInterval(() => send("?"), 250);
+</script>
+</body>
+</html>

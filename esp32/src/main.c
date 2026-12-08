@@ -15,13 +15,14 @@
 #define AP_SSID_PREFIX "mantra radio"
 
 void bridge_start(void);  // bridge_task.cpp: SPI link to the Teensy
-void bridge_register_http(httpd_handle_t server);  // bridge_task.cpp: example /set, /status
+void bridge_register_http(httpd_handle_t server);  // bridge_task.cpp: example /set, /status, /synth
 
 static const char *TAG = "mantra";
 
 static esp_err_t root_get(httpd_req_t *req) {
     static const char page[] =
         "<!doctype html><html><body><h1>hello world</h1>"
+        "<p><a href=\"/synth\">Synth test page</a>: play the Teensy and move every sound setting</p>"
         "<p>Examples: <a href=\"/status\">status</a> &middot; <a href=\"/set\">settings</a></p>"
         "<p><a href=\"/update\">Update the Teensy firmware</a></p></body></html>";
     httpd_resp_set_type(req, "text/html");
@@ -58,6 +59,7 @@ static void start_ap(void) {
 
 static void start_http(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.lru_purge_enable = true;  // browsers hold idle keep-alive sockets; the synth page adds a WebSocket
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &cfg));
 
